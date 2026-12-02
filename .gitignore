@@ -22,3 +22,6 @@ go.work
 
 raft_*
 snapshot_*
+
+# Binary built by `go build` in src/
+/src/fd-raft

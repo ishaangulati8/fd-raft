@@ -101,7 +101,7 @@ func (ps *Persister) SaveStateAndSnapshot(state []byte, snapshot []byte) {
 	}
 	tempSnapFile := fmt.Sprintf("%s-temp", ps.snapshotFile)
 	// write to temp file and replace the existing file
-	if err := os.WriteFile(tempSnapFile, state, 0666); err != nil {
+	if err := os.WriteFile(tempSnapFile, snapshot, 0666); err != nil {
 		panic(err)
 	}
 	if err := os.Rename(tempSnapFile, ps.snapshotFile); err != nil {

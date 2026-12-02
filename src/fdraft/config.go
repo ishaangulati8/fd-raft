@@ -23,7 +23,7 @@ type Node struct {
 }
 
 func (config Config) GetAtIndex(index int) (Node, error) {
-	if index > len(config.Nodes) {
+	if index >= len(config.Nodes) {
 
 		return Node{}, errors.New("index > len")
 	}

@@ -4,6 +4,7 @@ package fdraft
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand"
 	"sort"
@@ -213,7 +214,7 @@ func (rf *Raft) GetState() (int, bool) {
 func (rf *Raft) GetCommitQuorum() []int {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-	commitQuorum := make([]int, COMMIT_QUORUM_SIZE)
+	commitQuorum := make([]int, len(rf.CommitQuorum))
 	copy(commitQuorum, rf.CommitQuorum)
 	return commitQuorum
 }
@@ -609,6 +610,10 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 
 	reply.Term = rf.CurrentTerm
 	reply.VoteGranted = false
+	if args.Term < rf.CurrentTerm {
+		lablog.Debug(rf.me, lablog.Vote, "Rejecting stale candidate %d with term %d, as current term %d", args.CandidateId, args.Term, rf.CurrentTerm)
+		return
+	}
 	if rf.CurrentTerm < args.Term {
 		////////fmt.Println("Me ", rf.me, " becoming follower Request vote")
 		rf.becomeFollower(args.Term)
@@ -752,7 +757,6 @@ func (entry *AppendEntriesArgs) lastEntryIndex() int {
 
 // Actual AppendEntries sender for a follower.
 func (rf *Raft) appendEntrySender(term, peer int) {
-	okChan := make(chan bool, 1)
 send:
 	rf.mu.Lock()
 	lablog.Debug(rf.me, lablog.Heart, "commit index %d, next indexes: %v", rf.commitIndex, rf.nextIndex)
@@ -782,20 +786,17 @@ send:
 	rf.mu.Unlock()
 	reply := new(AppendEntriesReply)
 
-	// retry:
 	var startTime = time.Now()
-	// rpc function for timeout based rpcs.
-	go func(args *AppendEntriesArgs, reply *AppendEntriesReply, okChan chan bool) {
-		ok := rf.sendAppendEntry(peer, args, reply)
-		select {
-		case okChan <- ok: // non blocking send
-		default:
-		}
-	}(args, reply, okChan)
+	// Each attempt gets its own reply, result channel and context: cancelling
+	// on timeout stops the transport retrying an attempt we have given up on,
+	// and a late result can never be read as a later attempt's.
+	ctx, cancel := context.WithCancel(context.Background())
+	okChan := make(chan bool, 1) // buffered: the send never blocks or is lost
+	go func() { okChan <- rf.sendAppendEntry(ctx, peer, args, reply) }()
 
 	select {
 	case <-time.After(RPC_TIMEOUT_DURATION):
-		// add
+		cancel()
 		//fmt.Println(rf.me, " Leader failed append entries for the follower after timeout ", peer)
 		rf.mu.Lock()
 		if rf.role == Leader && rf.CurrentTerm == term {
@@ -825,6 +826,7 @@ send:
 		time.Sleep(20 * time.Millisecond)
 		goto send
 	case ok := <-okChan:
+		cancel()
 		// end := time.Now().UnixNano()
 		// if !timer.Stop() {
 		// ////fmt.Println("Leader:  ", rf.me," Timer not stopped: ", peer)
@@ -983,7 +985,7 @@ func (rf *Raft) checkCommit() {
 			// //fmt.Println("Checking commit quorum for commit")
 			quorumCount := 0
 			for _, peer := range rf.CommitQuorum {
-				if rf.matchIndex[peer] == index {
+				if rf.matchIndex[peer] >= index {
 					quorumCount += 1
 				} else {
 					break
@@ -997,7 +999,7 @@ func (rf *Raft) checkCommit() {
 		if !commitQuorumSatisfied {
 			// //fmt.Println("Checking majority quorum for commit")
 			for peer := range rf.matchIndex {
-				if rf.matchIndex[peer] == index {
+				if rf.matchIndex[peer] >= index {
 					count += 1
 				}
 			}
@@ -1030,9 +1032,8 @@ func (rf *Raft) checkCommit() {
 }
 
 // Actual RPC call for AppendEntries.
-func (rf *Raft) sendAppendEntry(server int, args *AppendEntriesArgs, reply *AppendEntriesReply) bool {
-	// ok := rf.peers[server].Call("Raft.AppendEntries", args, reply)
-	ok := rf.rpcServer.Call(server, "Raft.AppendEntries", args, reply)
+func (rf *Raft) sendAppendEntry(ctx context.Context, server int, args *AppendEntriesArgs, reply *AppendEntriesReply) bool {
+	ok := rf.rpcServer.CallContext(ctx, server, "Raft.AppendEntries", args, reply)
 	return ok
 }
 
@@ -1343,19 +1344,18 @@ func (rf *Raft) installSnapshotSender(term, peer int) {
 	rf.snapshotReqSerialMap[peer] = index
 	rf.mu.Unlock()
 	lablog.Debug(rf.me, lablog.Snap, "Sending install snapshot to the follower %d, with LastIncludedIndex %d and LastIncluded Term %d", peer, args.LastIncludedIndex, args.LastIncludedTerm)
-	reply := new(InstallSnapshotReply)
-	okChan := make(chan bool)
 retry:
 	startTime := time.Now()
-	go func() {
-		ok := rf.sendInstallSnapshot(peer, args, reply)
-		select {
-		case okChan <- ok:
-		default:
-		}
-	}()
+	// Per attempt, as in appendEntrySender: a fresh reply (an abandoned attempt
+	// may still decode into its own), a buffered result channel, and a context
+	// cancelled once the attempt is over.
+	reply := new(InstallSnapshotReply)
+	ctx, cancel := context.WithCancel(context.Background())
+	okChan := make(chan bool, 1)
+	go func() { okChan <- rf.sendInstallSnapshot(ctx, peer, args, reply) }()
 	select {
 	case <-time.After(SNAPSHOT_TIMEOUT_DURATION):
+		cancel()
 		rf.mu.Lock()
 		if rf.role == Leader && rf.CurrentTerm == term {
 			rf.unansweredRPCCount[peer] = rf.unansweredRPCCount[peer] + 1
@@ -1371,6 +1371,7 @@ retry:
 		time.Sleep(20 * time.Millisecond)
 		goto retry
 	case ok := <-okChan:
+		cancel()
 		rf.mu.Lock()
 		if args.Term != rf.CurrentTerm || rf.role != Leader {
 			// stale request or leadership has passed.
@@ -1487,9 +1488,8 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 	reply.Success = true
 }
 
-func (rf *Raft) sendInstallSnapshot(server int, args *InstallSnapshotArgs, reply *InstallSnapshotReply) bool {
-	// ok := rf.peers[server].Call("Raft.InstallSnapshot", args, reply)
-	ok := rf.rpcServer.Call(server, "Raft.InstallSnapshot", args, reply)
+func (rf *Raft) sendInstallSnapshot(ctx context.Context, server int, args *InstallSnapshotArgs, reply *InstallSnapshotReply) bool {
+	ok := rf.rpcServer.CallContext(ctx, server, "Raft.InstallSnapshot", args, reply)
 	return ok
 }
 
