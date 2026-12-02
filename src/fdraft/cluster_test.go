@@ -4,49 +4,99 @@ import (
 	"fmt"
 	"net"
 	"net/rpc"
+	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
 
 // testCluster runs n full nodes (Raft + KVServer + net/rpc) in-process on
-// loopback ports, each with its own temp-dir persister.
+// loopback ports. Each node keeps its persister files in its own temp dir, so a
+// killed node can be restarted from what it wrote to disk.
 type testCluster struct {
-	t       *testing.T
-	nodes   []Node
-	servers []*Server
-	dead    []bool
+	t            *testing.T
+	nodes        []Node
+	servers      []*Server
+	lns          []net.Listener
+	dirs         []string
+	dead         []bool
+	batching     int
+	maxraftstate int
+}
+
+type clusterOpts struct {
+	batching     int // 1 = leader sends entries from the batcher, as in the -bat- experiments
+	maxraftstate int // snapshot threshold in bytes; -1 disables snapshots
 }
 
 func newTestCluster(t *testing.T, n int) *testCluster {
+	return newTestClusterOpts(t, n, clusterOpts{maxraftstate: -1})
+}
+
+func newTestClusterOpts(t *testing.T, n int, o clusterOpts) *testCluster {
 	t.Helper()
-	c := &testCluster{t: t, nodes: testNodes(n), servers: make([]*Server, n), dead: make([]bool, n)}
-	lns := make([]net.Listener, n)
+	c := &testCluster{
+		t: t, nodes: testNodes(n), servers: make([]*Server, n), lns: make([]net.Listener, n),
+		dirs: make([]string, n), dead: make([]bool, n), batching: o.batching, maxraftstate: o.maxraftstate,
+	}
 	for i := range c.nodes {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		lns[i] = ln
+		c.lns[i] = ln
 		c.nodes[i].Address = ln.Addr().String()
+		c.dirs[i] = t.TempDir()
 	}
 	for i := range c.nodes {
-		c.servers[i] = newServer(i, 0, Config{Nodes: c.nodes}, newTestPersister(t, i), lns[i], -1)
-		go c.servers[i].serve()
+		c.startServer(i)
 	}
 	t.Cleanup(func() {
-		for i, s := range c.servers {
+		for i := range c.servers {
 			if !c.dead[i] {
-				s.Kill()
+				c.kill(i)
 			}
 		}
 	})
 	return c
 }
 
+// persister opens node i's files afresh, as a restarted process would.
+func (c *testCluster) persister(i int) *Persister {
+	return &Persister{
+		id:           i,
+		raftFile:     filepath.Join(c.dirs[i], "raft"),
+		snapshotFile: filepath.Join(c.dirs[i], "snapshot"),
+	}
+}
+
+func (c *testCluster) startServer(i int) {
+	c.servers[i] = newServer(i, c.batching, Config{Nodes: c.nodes}, c.persister(i), c.lns[i], c.maxraftstate)
+	c.dead[i] = false
+	go c.servers[i].serve()
+}
+
+// kill crashes node i; Server.Kill also closes all of its connections.
 func (c *testCluster) kill(i int) {
 	c.dead[i] = true
 	c.servers[i].Kill()
+}
+
+// restart brings a killed node back on the same address, from its own files.
+func (c *testCluster) restart(i int) {
+	c.t.Helper()
+	if !c.dead[i] {
+		c.t.Fatalf("restart of live node %d", i)
+	}
+	var ln net.Listener
+	waitFor(c.t, 5*time.Second, fmt.Sprintf("rebinding %s", c.nodes[i].Address), func() bool {
+		var err error
+		ln, err = net.Listen("tcp", c.nodes[i].Address)
+		return err == nil
+	})
+	c.lns[i] = ln
+	c.startServer(i)
 }
 
 func (c *testCluster) rf(i int) *Raft { return c.servers[i].Proxy.kvServer.rf }
@@ -123,10 +173,47 @@ func (c *testCluster) waitReplicated(timeout time.Duration, want map[string]stri
 }
 
 func TestClusterReplicationAndFailover(t *testing.T) {
+	skipShort(t)
+	runReplicationAndFailover(t, newTestCluster(t, 5))
+}
+
+// The same scenario with batching on: the leader persists and sends new
+// entries from the batcher every BATCHER_DURATION instead of on each Start.
+func TestClusterBatchingReplicationAndFailover(t *testing.T) {
+	skipShort(t)
+	runReplicationAndFailover(t, newTestClusterOpts(t, 5, clusterOpts{batching: 1, maxraftstate: -1}))
+}
+
+func skipShort(t *testing.T) {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("cluster test waits for Raft's 15s startup delay")
 	}
-	c := newTestCluster(t, 5)
+}
+
+// concurrentWrites runs one clerk per writer (a Clerk is not safe for
+// concurrent use), each putting n keys prefixed by its id, and records them in want.
+func (c *testCluster) concurrentWrites(writers, n int, prefix string, want map[string]string) {
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for w := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ck := c.clerk()
+			for i := range n {
+				k, v := fmt.Sprintf("%s-%d-%d", prefix, w, i), fmt.Sprint(i)
+				ck.Put(k, v)
+				mu.Lock()
+				want[k] = v
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func runReplicationAndFailover(t *testing.T, c *testCluster) {
 	ck := c.clerk()
 
 	// --- 1. Election and basic replication -------------------------------
@@ -135,7 +222,7 @@ func TestClusterReplicationAndFailover(t *testing.T) {
 
 	want := map[string]string{}
 	within(t, 15*time.Second, "initial writes", func() {
-		for i := 0; i < 10; i++ {
+		for i := range 10 {
 			k := fmt.Sprintf("k%d", i)
 			ck.Put(k, "v")
 			ck.Append(k, fmt.Sprint(i))
@@ -149,6 +236,10 @@ func TestClusterReplicationAndFailover(t *testing.T) {
 		if got := ck.Get("missing"); got != "" {
 			t.Errorf("Get(missing) = %q, want \"\"", got)
 		}
+	})
+	// Concurrent clients: with batching, several entries share one append.
+	within(t, 30*time.Second, "concurrent writes", func() {
+		c.concurrentWrites(5, 10, "c", want)
 	})
 	c.waitReplicated(10*time.Second, want)
 
@@ -169,17 +260,30 @@ func TestClusterReplicationAndFailover(t *testing.T) {
 
 	// --- 3. Commit-quorum member failure: writes continue and the leader
 	//        replaces the failed member in its commit quorum ----------------
+	// The quorum may still name the node killed in step 2; the leader must
+	// replace it before a live member can be failed.
 	var quorum []int
-	waitFor(t, 15*time.Second, "stable commit quorum", func() bool {
+	waitFor(t, 20*time.Second, "stable commit quorum of live nodes", func() bool {
 		quorum = c.stableQuorum(leader)
-		return quorum != nil
+		if quorum == nil {
+			return false
+		}
+		for _, id := range quorum {
+			if c.dead[id] {
+				return false
+			}
+		}
+		return true
 	})
 	victim := quorum[0]
+	if c.dead[victim] {
+		t.Fatalf("victim %d is already dead", victim)
+	}
 	c.kill(victim)
 	t.Logf("leader %d: killed commit-quorum member %d", leader, victim)
 
 	within(t, 15*time.Second, "writes after commit-quorum failure", func() {
-		for i := 0; i < 5; i++ {
+		for i := range 5 {
 			k := fmt.Sprintf("q%d", i)
 			ck.Put(k, "x")
 			want[k] = "x"

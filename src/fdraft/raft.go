@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -17,12 +18,11 @@ import (
 	lablog "fd-raft/fdraft/logger"
 
 	"github.com/sasha-s/go-deadlock"
-	"golang.org/x/exp/slices"
 )
 
 type ApplyMsg struct {
 	CommandValid bool
-	Command      interface{}
+	Command      any
 	CommandIndex int
 	Type         int
 
@@ -101,12 +101,15 @@ type Raft struct {
 	quorumChangeChan                                  chan bool // Channel to initiate commit quorum change when one of the followers hasn't responded for 20 continuos RPCs, only use non blocking send.
 	zone                                              int
 	batching                                          int
+	persistSeq                                        uint64 // numbers persisted states in the order produced; see Persister.lastSeq
+	lastEncodedState                                  []byte // encoding that persistSeq numbers; an unchanged state keeps its number
+	fallbackIndex                                     int    // leader: highest index already broadcast by fallBackToMajority this term
 }
 
 type Log struct {
 	Term          int
 	Index         int
-	Command       interface{}
+	Command       any
 	Type          int
 	Configuration NoOpEntry
 }
@@ -232,22 +235,39 @@ func (rf *Raft) encodedRaftState() []byte {
 	return buffer.Bytes()
 }
 
-// save Raft's persistent state to stable storage,
-// where it can later be retrieved after a crash and restart.
-func (rf *Raft) persist() {
-	buffer := new(bytes.Buffer)
-	encoder := labgob.NewEncoder(buffer)
-	encoder.Encode(rf.VotedFor)
-	encoder.Encode(rf.CurrentTerm)
-	encoder.Encode(rf.LastIncludedIndex)
-	encoder.Encode(rf.LastIncludedTerm)
-	encoder.Encode(rf.LastKnownLeader)
-	encoder.Encode(rf.CommitQuorum)
-	encoder.Encode(rf.Logs)
-	data := buffer.Bytes()
-	rf.persister.SaveRaftState(data)
-	// lablog.Debug(rf.me, lablog.Persist, "Written to Storage VotedFor: %d, CurrentTerm: %d, Logs: %v", rf.VotedFor, rf.CurrentTerm, rf.Logs)
+// nextPersistedState encodes the current persistent state and numbers it.
+// Call with rf.mu held. A changed state gets the next number; an unchanged one
+// keeps its number, so the Persister writes it once and later calls only wait
+// for that write instead of rewriting it (most heartbeats and rejected votes
+// change nothing). Numbering here, under rf.mu, is also what lets the
+// Persister drop a write that reaches the disk after a newer one.
+func (rf *Raft) nextPersistedState() (uint64, []byte) {
+	data := rf.encodedRaftState()
+	if rf.persistSeq == 0 || !bytes.Equal(data, rf.lastEncodedState) {
+		rf.persistSeq++
+		rf.lastEncodedState = data
+	}
+	return rf.persistSeq, data
+}
 
+// persist writes Raft's persistent state to stable storage before returning,
+// while rf.mu is still held, so nothing can act on the new state before it is
+// written. The leader's own log entries need this: checkCommit counts the
+// leader as a replica.
+func (rf *Raft) persist() {
+	seq, data := rf.nextPersistedState()
+	rf.persister.SaveRaftState(seq, data)
+}
+
+// persistAndUnlock encodes the state under rf.mu, releases rf.mu, then writes.
+// RPC handlers defer it in place of rf.mu.Unlock: net/rpc sends the reply
+// only after the handler returns, and deferred calls run before that, so the
+// reply still waits for the write, but other goroutines no longer wait on
+// rf.mu while the disk does.
+func (rf *Raft) persistAndUnlock() {
+	seq, data := rf.nextPersistedState()
+	rf.mu.Unlock()
+	rf.persister.SaveRaftState(seq, data)
 }
 
 // restore previously persisted state.
@@ -326,14 +346,14 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 	rf.snapShotCache = cache
 	rf.Logs = rf.Logs[index-rf.LastIncludedIndex:]
 	rf.LastIncludedIndex, rf.LastIncludedTerm = lastIncludedIndex, lastIncludedTerm
-	raftState := rf.encodedRaftState()
-	rf.persister.SaveStateAndSnapshot(raftState, snapshot)
+	seq, raftState := rf.nextPersistedState()
+	rf.persister.SaveStateAndSnapshot(seq, raftState, snapshot)
 	// lastLogIndex, lastLogTerm = rf.getLastLogIndexAndTerm()
 	lablog.Debug(rf.me, lablog.Snap, "Install snapshot successful for last included index %d", lastLogIndex)
 	// lablog.Debug(rf.me, lablog.Snap, "Snapshot successful for index %d, my last included index %d and  my log is %v and current lastLogIndex %d and lastLogTerm and value at index 12 %v", index, rf.LastIncludedIndex, rf.Logs, lastLogIndex, lastLogTerm)
 }
 
-func (rf *Raft) Start(command interface{}) (int, int, bool) {
+func (rf *Raft) Start(command any) (int, int, bool) {
 	rf.mu.Lock()
 	// defer
 	// defer rf.mu.Unlock()
@@ -367,6 +387,7 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 
 func (rf *Raft) Kill() {
 	atomic.StoreInt32(&rf.dead, 1)
+	rf.persister.Close() // waits for an in-flight write; drops later ones
 	rf.applyCond.Cond.Broadcast()
 	// Your code here, if desired.
 }
@@ -605,8 +626,8 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	// Your code here (2A, 2B).
 	fmt.Println("Got vote request from", rf.me, args.CandidateId)
 	rf.mu.Lock()
-	defer rf.mu.Unlock()
-	defer rf.persist()
+	// Runs last: the vote is written outside rf.mu, before the reply is sent.
+	defer rf.persistAndUnlock()
 
 	reply.Term = rf.CurrentTerm
 	reply.VoteGranted = false
@@ -653,6 +674,7 @@ func (rf *Raft) becomeLeader() {
 	rf.snapShotCache = make([]Log, 0)
 	rf.ewmavgMap = map[int]EwmaEntry{}
 	rf.LastKnownLeader = rf.me
+	rf.fallbackIndex = 0
 	lastIndex, _ := rf.getLastLogIndexAndTerm()
 	for index := range rf.peers {
 		if index == rf.me {
@@ -696,7 +718,7 @@ func (rf *Raft) becomeLeader() {
 func (rf *Raft) getNearestNodes() []int {
 	// nodes id are synonymous to zone. Zones are arranged in the form of a zone.
 	commitQuorum := make([]int, 0)
-	for i := 0; i < COMMIT_QUORUM_SIZE; i++ {
+	for i := range COMMIT_QUORUM_SIZE {
 		//fmt.Println(rf.me, " Nearby Node: ", rf.peers[rf.me].NearByNodes[i])
 		commitQuorum = append(commitQuorum, rf.peers[rf.me].NearByNodes[i])
 	}
@@ -728,6 +750,30 @@ func (rf *Raft) sendAppendEntries(term, quorumType int) {
 		}
 	}
 
+}
+
+// fallBackToMajority is called when a commit-quorum member failed to take
+// entries up to lastIndex that are not yet committed: the other peers are sent
+// those entries so a majority can commit them instead. It broadcasts once per
+// new uncommitted index, and not to the failed member, whose own sender keeps
+// retrying it. Previously every failed attempt broadcast to all peers,
+// including the failed one, whose new sender failed and broadcast again with no
+// backoff, flooding the live followers. Call with rf.mu held; returns the
+// peers sent to.
+func (rf *Raft) fallBackToMajority(term, failedPeer, lastIndex int) []int {
+	if lastIndex <= rf.fallbackIndex {
+		return nil // already broadcast; the heartbeat keeps delivering it
+	}
+	rf.fallbackIndex = lastIndex
+	fmt.Println(rf.me, " Commit-quorum member", failedPeer, "failed; sending entries up to", lastIndex, "to all peers")
+	var sent []int
+	for p := range rf.peers {
+		if p != rf.me && p != failedPeer {
+			sent = append(sent, p)
+			go rf.appendEntrySender(term, p)
+		}
+	}
+	return sent
 }
 
 // check if the request can be retried
@@ -812,12 +858,12 @@ send:
 			rf.mu.Unlock()
 			return
 		}
-		// check if need to send to the cluster or just the node.
 		if quorumType == ALL_NODES {
-			fmt.Println("Sending message to all the nodes after timeout.")
-			rf.sendAppendEntries(rf.CurrentTerm, ALL_NODES)
-			rf.mu.Unlock()
-			return
+			rf.fallBackToMajority(term, peer, args.lastEntryIndex())
+			if i < rf.reqSerialMap[peer] {
+				rf.mu.Unlock() // a newer sender to this peer carries on
+				return
+			}
 		}
 		rf.mu.Unlock()
 		// retry
@@ -850,12 +896,12 @@ send:
 				rf.mu.Unlock()
 				return
 			}
-			// check if need to send to the cluster or just the node.
 			if quorumType == ALL_NODES {
-				fmt.Println("Sending message to all the nodes as !ok.")
-				rf.sendAppendEntries(rf.CurrentTerm, ALL_NODES)
-				rf.mu.Unlock()
-				return
+				rf.fallBackToMajority(term, peer, args.lastEntryIndex())
+				if i < rf.reqSerialMap[peer] {
+					rf.mu.Unlock() // a newer sender to this peer carries on
+					return
+				}
 			}
 			rf.mu.Unlock()
 			time.Sleep(20 * time.Millisecond)
@@ -975,10 +1021,10 @@ func (rf *Raft) checkCommit() {
 	// if pending commit quorum -> use majority commit
 	// else use commit quorum.
 	// //fmt.Println(rf.me, " Leader Checking the committer, commit Index: ", rf.commitIndex, " last applied: ", rf.lastApplied, "last index and term", len(rf.Logs))
-	for i := len(rf.Logs) - 1; i >= 0; i-- {
+	for _, v := range slices.Backward(rf.Logs) {
 		commitQuorumSatisfied := false
-		index := rf.Logs[i].Index
-		term := rf.Logs[i].Term
+		index := v.Index
+		term := v.Term
 		count := 1
 		if !rf.pendingQuorumChange && len(rf.CommitQuorum) > 0 {
 			// check match index of the commit quorum if it
@@ -1116,14 +1162,16 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	// lablog.Debug(rf.me, lablog.Heart, "Received AppendEntries Req %v,and commit index %d", args, rf.commitIndex)
 	// defer time.Sleep(time.Duration(rf.me*rf.rand.Intn(10)) * time.Millisecond)
 
-	defer rf.mu.Unlock()
 	reply.Success = false
 	reply.Term = rf.CurrentTerm
 	if args.Term < rf.CurrentTerm || rf.killed() {
+		rf.mu.Unlock()
 		return
 	}
+	// Deferred calls run in reverse: the election timer is reset under rf.mu,
+	// then the state is written outside it, before the reply is sent.
+	defer rf.persistAndUnlock()
 	defer rf.resetElectionTimeout()
-	defer rf.persist()
 	if args.Term > rf.CurrentTerm || (rf.CurrentTerm == args.Term && rf.role != Follower) {
 		rf.becomeFollower(args.Term)
 		// doPersist = true
@@ -1214,13 +1262,6 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 
 	lablog.Debug(rf.me, lablog.Heart, "Processed AppendEntries and commit index %d and log %v", rf.commitIndex, rf.Logs)
 
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 func (rf *Raft) becomeFollower(term int) {
@@ -1482,8 +1523,8 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 	rf.lastApplied = args.LastIncludedIndex
 	// rf.CommitQuorum = args.CommitQuorum
 	lablog.Debug(rf.me, lablog.Snap, "Install snapshot successful, LastIncludedIndex %d, LastIncludedTerm %d, CommitIndex %d, and LastAppliedIndex %d", rf.LastIncludedIndex, rf.LastIncludedTerm, rf.commitIndex, rf.lastApplied)
-	encodedState := rf.encodedRaftState()
-	rf.persister.SaveStateAndSnapshot(encodedState, args.Data)
+	seq, encodedState := rf.nextPersistedState()
+	rf.persister.SaveStateAndSnapshot(seq, encodedState, args.Data)
 	rf.applyCond.Cond.Broadcast()
 	reply.Success = true
 }
@@ -1491,13 +1532,6 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 func (rf *Raft) sendInstallSnapshot(ctx context.Context, server int, args *InstallSnapshotArgs, reply *InstallSnapshotReply) bool {
 	ok := rf.rpcServer.CallContext(ctx, server, "Raft.InstallSnapshot", args, reply)
 	return ok
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 func (rf *Raft) quorumAdapter() {
@@ -1554,9 +1588,7 @@ func (rf *Raft) quorumAdapter() {
 
 			// check if the newly selected quorum is equal to the old quorum
 			// This could happen if the previous quorum is still the fastest and doesn't maintain latency requirements.
-			sort.Slice(newCommitQuorum, func(i, j int) bool {
-				return newCommitQuorum[i] < newCommitQuorum[j]
-			})
+			slices.Sort(newCommitQuorum)
 			if checkSliceEquals(newCommitQuorum, rf.CommitQuorum) {
 				// no need to change the quorum as they are equal.
 				rf.mu.Unlock()

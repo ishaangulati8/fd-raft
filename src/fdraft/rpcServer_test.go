@@ -3,6 +3,7 @@ package fdraft
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/rpc"
 	"sync"
@@ -74,10 +75,11 @@ func TestCallRoundTripAndKilledPeer(t *testing.T) {
 		t.Fatal("connection was not cached")
 	}
 
-	// The killed peer still answers on the open connection, with errKilled.
-	// That is final: no retries, and the healthy connection is kept.
+	// A stopped KV server still answers on the open connection, with
+	// errKilled. That is final: no retries, and the healthy connection is kept.
 	conn := caller.peer(1).client.Load()
-	target.Kill()
+	target.Proxy.kvServer.Kill()
+	defer target.Kill()
 	start := time.Now()
 	if caller.Call(1, "Raft.RequestVote", &RequestVoteArgs{Term: 2, CandidateId: 0}, &RequestVoteReply{}) {
 		t.Fatal("Call to killed peer succeeded")
@@ -87,6 +89,40 @@ func TestCallRoundTripAndKilledPeer(t *testing.T) {
 	}
 	if caller.peer(1).client.Load() != conn {
 		t.Fatal("healthy connection was dropped after a server error")
+	}
+}
+
+// Server.Kill closes its connections as a crash would: a peer's cached
+// connection breaks and is dropped, and the killed server stops calling out.
+func TestKillClosesConnections(t *testing.T) {
+	target := newTestServer(t)
+	go target.serve()
+	caller := newCaller(target.listener.Addr().String())
+	if !caller.Call(1, "Raft.RequestVote", &RequestVoteArgs{Term: 1}, &RequestVoteReply{}) {
+		t.Fatal("Call to live peer failed")
+	}
+
+	// target calls out to the caller too, so it holds an outgoing connection.
+	callerLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer callerLn.Close()
+	target.setPeers([]Node{{Id: 0}, {Id: 1, Address: callerLn.Addr().String()}})
+	out := target.peer(1)
+
+	target.Kill()
+	if caller.Call(1, "Raft.RequestVote", &RequestVoteArgs{Term: 2}, &RequestVoteReply{}) {
+		t.Fatal("Call to killed server succeeded")
+	}
+	if caller.peer(1).client.Load() != nil {
+		t.Fatal("broken connection to the killed server is still cached")
+	}
+	if !out.closed {
+		t.Fatal("killed server's outgoing peer connection was not closed")
+	}
+	if target.Call(1, "Raft.RequestVote", &RequestVoteArgs{}, &RequestVoteReply{}) {
+		t.Fatal("killed server could still call a peer")
 	}
 }
 
@@ -159,14 +195,12 @@ func TestPeerConnCoalescesFailedDials(t *testing.T) {
 	const callers = 20
 	var wg sync.WaitGroup
 	start := time.Now()
-	for i := 0; i < callers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range callers {
+		wg.Go(func() {
 			if c, err := p.get(); err == nil || c != nil {
 				t.Errorf("get() = %v, %v; want error", c, err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -388,5 +422,163 @@ func TestCallContextAlreadyCancelled(t *testing.T) {
 	cancel()
 	if caller.CallContext(ctx, 1, "Raft.RequestVote", &RequestVoteArgs{}, &RequestVoteReply{}) || dials.Load() != 0 {
 		t.Fatal("cancelled context still attempted the call")
+	}
+}
+
+// stuckPeer accepts connections but never reads, so a large enough request
+// fills the TCP buffers and the sender's write blocks, as with a blackholed
+// host.
+func stuckPeer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var conns []net.Conn
+	var mu sync.Mutex
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		mu.Lock()
+		for _, c := range conns {
+			c.Close()
+		}
+		mu.Unlock()
+	})
+	return ln.Addr().String()
+}
+
+// A write to a peer that stops reading fails after the write timeout and the
+// connection is dropped, instead of blocking the caller (and every call queued
+// behind it) until TCP keepalive gives up.
+func TestStuckWriteBreaksConnection(t *testing.T) {
+	caller := newCaller(stuckPeer(t))
+	p := caller.peer(1)
+	p.dial = func(addr string) (net.Conn, error) {
+		conn, err := net.DialTimeout("tcp", addr, dialTimeout)
+		if err != nil {
+			return nil, err
+		}
+		return deadlineConn{Conn: conn, timeout: 100 * time.Millisecond}, nil
+	}
+	big := make([]byte, 64<<20) // far larger than the loopback socket buffers
+
+	done := make(chan bool, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		var reply int
+		done <- caller.CallContext(ctx, 1, "Slow.Sleep", big, &reply)
+	}()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("call to a peer that never reads succeeded")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("call blocked on a write that could not progress")
+	}
+	// The failed write broke the connection even though ctx had expired by
+	// then; it must not stay cached.
+	if p.client.Load() != nil {
+		t.Fatal("broken connection still cached")
+	}
+}
+
+func TestDeadlineConnPassesNormalWrites(t *testing.T) {
+	target := newTestServer(t)
+	go target.serve()
+	defer target.Kill()
+	caller := newCaller(target.listener.Addr().String())
+	conn, err := dialTCP(target.listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if _, ok := conn.(deadlineConn); !ok {
+		t.Fatalf("dialTCP returned %T, want deadlineConn", conn)
+	}
+	if !caller.Call(1, "Raft.RequestVote", &RequestVoteArgs{Term: 1}, &RequestVoteReply{}) {
+		t.Fatal("normal call failed through deadlineConn")
+	}
+}
+
+// A node killed while a handler runs must not send that handler's reply: the
+// state it reports (here, a granted vote) may never have reached disk.
+func TestHandlerKilledMidWriteSendsNoReply(t *testing.T) {
+	s := newTestServer(t)
+	defer s.Kill()
+	rf := s.Proxy.kvServer.rf
+	ps := rf.persister
+
+	ps.mu.Lock() // the handler's write will wait here
+	errc := make(chan error, 1)
+	reply := &RequestVoteReply{}
+	go func() { errc <- s.Proxy.RequestVote(&RequestVoteArgs{Term: 1, CandidateId: 1}, reply) }()
+	waitFor(t, 2*time.Second, "vote granted in memory", func() bool {
+		rf.mu.Lock()
+		defer rf.mu.Unlock()
+		return rf.VotedFor == 1
+	})
+	// What Kill does, in its order, while the write is still waiting:
+	// mark the node dead, then close the persister (the write is dropped).
+	atomic.StoreInt32(&s.Proxy.kvServer.dead, 1)
+	atomic.StoreInt32(&rf.dead, 1)
+	ps.closed = true
+	ps.mu.Unlock()
+
+	if err := <-errc; err != errKilled {
+		t.Fatalf("RequestVote returned %v (VoteGranted=%v) after its write was dropped; want errKilled",
+			err, reply.VoteGranted)
+	}
+}
+
+// silentListener accepts connections and reads requests but never answers,
+// like a hung process whose kernel still accepts data.
+func silentListener(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { conn.Close() })
+			go io.Copy(io.Discard, conn)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// A connection whose calls keep timing out is dropped after
+// maxConsecutiveTimeouts, so the next call redials instead of queueing more
+// requests on a stream nobody reads.
+func TestCallDropsConnectionAfterRepeatedTimeouts(t *testing.T) {
+	caller := newCaller(silentListener(t))
+	p := caller.peer(1)
+	for i := 1; i <= maxConsecutiveTimeouts; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		if caller.CallContext(ctx, 1, "Raft.RequestVote", &RequestVoteArgs{}, &RequestVoteReply{}) {
+			t.Fatal("call to a silent peer succeeded")
+		}
+		cancel()
+		if dropped := p.client.Load() == nil; dropped != (i == maxConsecutiveTimeouts) {
+			t.Fatalf("after %d timeouts: connection dropped = %v", i, dropped)
+		}
 	}
 }

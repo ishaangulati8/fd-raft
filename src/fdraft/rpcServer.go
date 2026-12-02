@@ -26,6 +26,18 @@ const (
 	// so they fail immediately instead of each dialling a dead peer in turn.
 	// Kept below the retry backoff so a Call's own retries still redial.
 	dialBackoff = 5 * time.Millisecond
+	// A single write to a peer that makes no progress for this long fails and
+	// breaks the connection. Without it, a blackholed peer fills the TCP send
+	// buffer and the write blocks until TCP keepalive gives up (minutes), with
+	// every other call to that peer queued behind it. Long enough for a large
+	// snapshot over a slow WAN link; below SNAPSHOT_TIMEOUT_DURATION.
+	writeTimeout = 5 * time.Second
+	// A connection on which this many calls in a row time out without any
+	// success in between is dropped and redialled: a hung peer whose kernel
+	// still accepts data never breaks it otherwise, and every abandoned call
+	// stays pending on it. A late reply to an abandoned call is discarded
+	// anyway, so dropping loses nothing; one success resets the count.
+	maxConsecutiveTimeouts = 3
 )
 
 var (
@@ -39,6 +51,11 @@ type Server struct {
 	id       int
 	listener net.Listener
 	rpc      *rpc.Server
+
+	// Accepted connections, so Kill can close them as a crash would.
+	connsMu deadlock.Mutex
+	conns   map[net.Conn]struct{}
+	killed  bool // set by Kill; later connections are closed at once
 
 	// Peers by node id, excluding this node. Copy-on-write: the map is never
 	// modified after it is published, so Call reads it without locking and
@@ -73,7 +90,7 @@ func MakeServer(id, batching, nodeCount int, wg *deadlock.WaitGroup) *Server {
 		panic(err)
 	}
 	s := newServer(id, batching, config, MakePersister(id), ln, defaultMaxRaftState)
-	fmt.Println(id, " listening on: ", me.Address)
+	fmt.Println(id, " listening on: ", me.Address, " durable writes (fsync):", syncWrites)
 	go func() {
 		defer wg.Done()
 		s.serve()
@@ -119,15 +136,53 @@ func (s *Server) serve() {
 			}
 			panic(err)
 		}
-		go s.rpc.ServeConn(conn)
+		if !s.trackConn(conn) {
+			conn.Close() // accepted just as Kill ran
+			continue
+		}
+		go func() {
+			s.rpc.ServeConn(conn) // closes conn when it returns
+			s.untrackConn(conn)
+		}()
 	}
 }
 
-// Kill stops the node and its listener. Connections that are already open stay
-// up, but every RPC on them now fails with errKilled.
+func (s *Server) trackConn(conn net.Conn) bool {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	if s.killed {
+		return false
+	}
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]struct{})
+	}
+	s.conns[conn] = struct{}{}
+	return true
+}
+
+func (s *Server) untrackConn(conn net.Conn) {
+	s.connsMu.Lock()
+	delete(s.conns, conn)
+	s.connsMu.Unlock()
+}
+
+// Kill stops the node as a crash would: it stops Raft and the KV server, stops
+// accepting, and closes every connection, incoming and outgoing. Peers see
+// their connections break, drop them and redial, so once a node is restarted
+// on the same address they reach the new process, not the dead one.
 func (s *Server) Kill() {
 	s.Proxy.kvServer.Kill()
 	s.listener.Close()
+
+	s.connsMu.Lock()
+	s.killed = true
+	conns := s.conns
+	s.conns = nil
+	s.connsMu.Unlock()
+	for conn := range conns {
+		conn.Close()
+	}
+	s.setPeers(nil) // outgoing connections; later Calls fail at once
 	fmt.Println(s.id, " received kill")
 }
 
@@ -136,7 +191,7 @@ func (s *Server) Kill() {
  */
 
 // Call is CallContext without a deadline.
-func (s *Server) Call(id int, method string, args, reply interface{}) bool {
+func (s *Server) Call(id int, method string, args, reply any) bool {
 	return s.CallContext(context.Background(), id, method, args, reply)
 }
 
@@ -149,7 +204,7 @@ func (s *Server) Call(id int, method string, args, reply interface{}) bool {
 // the caller has given up on does not keep running in the background. A
 // request already on the wire cannot be recalled: its response may still be
 // decoded into reply later, so callers must not reuse reply after a cancel.
-func (s *Server) CallContext(ctx context.Context, id int, method string, args, reply interface{}) bool {
+func (s *Server) CallContext(ctx context.Context, id int, method string, args, reply any) bool {
 	p := (*s.peers.Load())[id]
 	if p == nil {
 		return false // not a peer in the current configuration
@@ -162,15 +217,25 @@ func (s *Server) CallContext(ctx context.Context, id int, method string, args, r
 		if err == nil {
 			err = callWithContext(ctx, client, method, args, reply)
 			if err == nil {
+				p.timeouts.Store(0)
 				return true
 			}
-			if ctx.Err() != nil {
-				return false // gave up; the connection is slow, not broken
-			}
 			if _, ok := err.(rpc.ServerError); ok {
+				p.timeouts.Store(0) // the peer answered
 				return false
 			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				// We stopped waiting. Once may be a slow peer; many in a row
+				// with no answer means a hung one.
+				p.noteTimeout(client)
+				return false
+			}
+			// A transport failure (e.g. a write that hit writeTimeout): the
+			// connection is broken even if ctx has also expired by now.
 			p.drop(client)
+			if ctx.Err() != nil {
+				return false
+			}
 		} else if errors.Is(err, errPeerRemoved) {
 			return false // removed mid-call; retrying cannot succeed
 		}
@@ -183,9 +248,21 @@ func (s *Server) CallContext(ctx context.Context, id int, method string, args, r
 	}
 }
 
-// callWithContext is client.Call that stops waiting when ctx is done.
-func callWithContext(ctx context.Context, client *rpc.Client, method string, args, reply interface{}) error {
+// callWithContext is client.Call that stops waiting when ctx is done. It
+// returns ctx.Err() only when it gave up waiting; any other error comes from
+// the call itself. client.Go writes the request before returning, so a write
+// that cannot progress is bounded by writeTimeout, not by ctx.
+func callWithContext(ctx context.Context, client *rpc.Client, method string, args, reply any) error {
 	call := client.Go(method, args, reply, make(chan *rpc.Call, 1))
+	// A call that already finished (e.g. its write failed inside Go) reports
+	// its own outcome, even if ctx expired meanwhile: a select with both cases
+	// ready picks at random and could disguise a broken connection as a
+	// timeout, keeping it cached.
+	select {
+	case <-call.Done:
+		return call.Error
+	default:
+	}
 	select {
 	case <-call.Done:
 		return call.Error
@@ -245,6 +322,8 @@ type peerConn struct {
 	client atomic.Pointer[rpc.Client] // nil until connected; read without locks
 	dial   func(addr string) (net.Conn, error)
 
+	timeouts atomic.Int32 // calls timed out in a row; see maxConsecutiveTimeouts
+
 	dialMu      deadlock.Mutex // one dial at a time; guards the fields below
 	closed      bool           // removed from the configuration; never reconnect
 	lastDialErr error
@@ -256,7 +335,27 @@ func newPeerConn(addr string) *peerConn {
 }
 
 func dialTCP(addr string) (net.Conn, error) {
-	return net.DialTimeout("tcp", addr, dialTimeout)
+	conn, err := net.DialTimeout("tcp", addr, dialTimeout)
+	if err != nil {
+		return nil, err
+	}
+	return deadlineConn{Conn: conn, timeout: writeTimeout}, nil
+}
+
+// deadlineConn fails any single write that makes no progress for timeout.
+// net/rpc then fails the call; bufio keeps failing later writes on the same
+// client, so nothing is written onto a stream a partial request corrupted, and
+// CallContext drops the connection and redials.
+type deadlineConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c deadlineConn) Write(b []byte) (int, error) {
+	if err := c.Conn.SetWriteDeadline(time.Now().Add(c.timeout)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Write(b)
 }
 
 // get returns the shared connection, dialling one if there is none. Concurrent
@@ -299,6 +398,15 @@ func (p *peerConn) close() {
 	}
 }
 
+// noteTimeout counts a call on c that timed out, and drops c once
+// maxConsecutiveTimeouts have done so with no answer in between.
+func (p *peerConn) noteTimeout(c *rpc.Client) {
+	if p.timeouts.Add(1) >= maxConsecutiveTimeouts {
+		p.timeouts.Store(0)
+		p.drop(c)
+	}
+}
+
 // drop closes a failed connection, unless it was already replaced by a newer one.
 func (p *peerConn) drop(c *rpc.Client) {
 	if p.client.CompareAndSwap(c, nil) {
@@ -310,6 +418,11 @@ func (p *peerConn) drop(c *rpc.Client) {
 * Exported RPC handlers
  */
 
+// alive is checked before and after every handler. After: Kill marks the node
+// dead before it closes the persister, so if the handler's write was dropped
+// by a concurrent Kill, alive already fails when the handler returns, and the
+// reply (a vote, an ack, an OK to a client) is replaced by errKilled. Without
+// it, a peer could act on state the node never wrote to disk.
 func (proxy *Proxy) alive() error {
 	if proxy.kvServer.killed() {
 		return errKilled
@@ -324,7 +437,7 @@ func (proxy *Proxy) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) 
 		return err
 	}
 	proxy.kvServer.rf.RequestVote(args, reply)
-	return nil
+	return proxy.alive()
 }
 
 func (proxy *Proxy) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) error {
@@ -332,7 +445,7 @@ func (proxy *Proxy) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesR
 		return err
 	}
 	proxy.kvServer.rf.AppendEntries(args, reply)
-	return nil
+	return proxy.alive()
 }
 
 func (proxy *Proxy) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapshotReply) error {
@@ -340,7 +453,7 @@ func (proxy *Proxy) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSna
 		return err
 	}
 	proxy.kvServer.rf.InstallSnapshot(args, reply)
-	return nil
+	return proxy.alive()
 }
 
 // KV Server
@@ -350,7 +463,7 @@ func (proxy *Proxy) PutAppend(args *PutAppendArgs, reply *PutAppendReply) error 
 		return err
 	}
 	proxy.kvServer.PutAppend(args, reply)
-	return nil
+	return proxy.alive()
 }
 
 func (proxy *Proxy) Get(args *GetArgs, reply *GetReply) error {
@@ -358,7 +471,7 @@ func (proxy *Proxy) Get(args *GetArgs, reply *GetReply) error {
 		return err
 	}
 	proxy.kvServer.Get(args, reply)
-	return nil
+	return proxy.alive()
 }
 
 /*

@@ -2,6 +2,7 @@ package fdraft
 
 import (
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -321,5 +322,126 @@ func TestOpAndResultString(t *testing.T) {
 		if got != want {
 			t.Errorf("got %q, want %q", got, want)
 		}
+	}
+}
+
+func newTestLeaderKV(t *testing.T) (*KVServer, *Raft) {
+	t.Helper()
+	rf := newTestRaft(t, 5, 0)
+	rf.role, rf.CurrentTerm, rf.batching = Leader, 1, 1
+	kv := &KVServer{rf: rf, commandTbl: map[int]commandEntry{}, Tbl: map[string]string{}, ClientTbl: map[int64]applyResult{}}
+	return kv, rf
+}
+
+func putAsync(kv *KVServer, args *PutAppendArgs) chan PutAppendReply {
+	done := make(chan PutAppendReply, 1)
+	go func() {
+		r := PutAppendReply{}
+		kv.PutAppend(args, &r)
+		done <- r
+	}()
+	return done
+}
+
+func recvPut(t *testing.T, done chan PutAppendReply) PutAppendReply {
+	t.Helper()
+	select {
+	case r := <-done:
+		return r
+	case <-time.After(2 * time.Second):
+		t.Fatal("PutAppend did not return")
+		return PutAppendReply{}
+	}
+}
+
+func TestKVPutAppendRejectsDuringInitialElection(t *testing.T) {
+	kv := &KVServer{rf: newTestRaft(t, 5, 0), commandTbl: map[int]commandEntry{}}
+	r := PutAppendReply{}
+	kv.PutAppend(&PutAppendArgs{Key: "k", Op: opPut}, &r)
+	if r.Err != ErrInitElection {
+		t.Fatalf("term-0 reply %q, want ErrInitElection", r.Err)
+	}
+}
+
+func TestKVPutAppendOnLeaderWaitsForApply(t *testing.T) {
+	kv, rf := newTestLeaderKV(t)
+	applyCh := make(chan ApplyMsg)
+	go kv.applier(applyCh, make(chan bool, 1), 0)
+	defer close(applyCh)
+
+	done := putAsync(kv, &PutAppendArgs{Key: "k", Value: "v", Op: opPut, ClientId: 1, OpId: 1})
+	waitFor(t, 2*time.Second, "entry in leader log", func() bool {
+		rf.mu.Lock()
+		defer rf.mu.Unlock()
+		return len(rf.Logs) == 1
+	})
+	rf.mu.Lock()
+	e := rf.Logs[0]
+	rf.mu.Unlock()
+	applyCh <- ApplyMsg{CommandValid: true, Command: e.Command, CommandIndex: e.Index, Type: CLIENT_OPERATION}
+
+	if r := recvPut(t, done); r.Err != OK {
+		t.Fatalf("PutAppend reply %+v, want OK", r)
+	}
+	if got := kv.get("k"); got != "v" {
+		t.Fatalf("k = %q after apply, want \"v\"", got)
+	}
+}
+
+func TestKVPutAppendFailsWhenTermChanges(t *testing.T) {
+	kv, rf := newTestLeaderKV(t)
+	done := putAsync(kv, &PutAppendArgs{Key: "k", Op: opPut, ClientId: 1, OpId: 1})
+	time.Sleep(20 * time.Millisecond)
+	rf.mu.Lock()
+	rf.becomeFollower(2)
+	rf.mu.Unlock()
+	if r := recvPut(t, done); r.Err != ErrWrongLeader {
+		t.Fatalf("reply %+v, want ErrWrongLeader", r)
+	}
+}
+
+// Shutdown while waiting: the applier closes the reply channel.
+func TestKVPutAppendShutdownWhileWaiting(t *testing.T) {
+	kv, rf := newTestLeaderKV(t)
+	applyCh := make(chan ApplyMsg)
+	go kv.applier(applyCh, make(chan bool, 1), 0)
+	done := putAsync(kv, &PutAppendArgs{Key: "k", Op: opPut, ClientId: 1, OpId: 1})
+	waitFor(t, 2*time.Second, "entry in leader log", func() bool {
+		rf.mu.Lock()
+		defer rf.mu.Unlock()
+		return len(rf.Logs) == 1
+	})
+	close(applyCh) // applier exits and closes pending reply channels
+	if r := recvPut(t, done); r.Err != ErrShutdown {
+		t.Fatalf("reply %+v, want ErrShutdown", r)
+	}
+}
+
+// Killed while waiting: both handlers give up with ErrShutdown.
+func TestKVHandlersKilledWhileWaiting(t *testing.T) {
+	kv, rf := newTestLeaderKV(t)
+	done := putAsync(kv, &PutAppendArgs{Key: "k", Op: opPut, ClientId: 1, OpId: 1})
+	gdone := make(chan GetReply, 1)
+	go func() {
+		r := GetReply{}
+		kv.Get(&GetArgs{Key: "k", ClientId: 2, OpId: 1}, &r)
+		gdone <- r
+	}()
+	waitFor(t, 2*time.Second, "entries in leader log", func() bool {
+		rf.mu.Lock()
+		defer rf.mu.Unlock()
+		return len(rf.Logs) == 2
+	})
+	atomic.StoreInt32(&kv.dead, 1)
+	if r := recvPut(t, done); r.Err != ErrShutdown {
+		t.Fatalf("PutAppend reply %+v, want ErrShutdown", r)
+	}
+	select {
+	case r := <-gdone:
+		if r.Err != ErrShutdown {
+			t.Fatalf("Get reply %+v, want ErrShutdown", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Get did not return after kill")
 	}
 }

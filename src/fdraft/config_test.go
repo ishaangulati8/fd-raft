@@ -2,9 +2,14 @@ package fdraft
 
 import (
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
+	"time"
+
+	"github.com/sasha-s/go-deadlock"
 )
 
 // chdir switches into dir for the duration of the test.
@@ -100,4 +105,113 @@ func TestGetAtIndexOutOfRange(t *testing.T) {
 	if _, err := cfg.GetAtIndex(3); err == nil {
 		t.Error("GetAtIndex(len) returned no error")
 	}
+}
+
+func mustPanicWith(t *testing.T, what string, f func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Fatalf("%s did not panic", what)
+		}
+	}()
+	f()
+}
+
+func TestBuildConfigBadFiles(t *testing.T) {
+	dir := t.TempDir()
+	os.Mkdir(filepath.Join(dir, "files"), 0o755)
+	chdir(t, dir)
+	mustPanicWith(t, "missing config", func() { BuildConfig(5) })
+	os.WriteFile(filepath.Join(dir, "files", "config-7.json"), []byte(`{"nodes": [`), 0o644)
+	mustPanicWith(t, "truncated JSON", func() { BuildConfig(7) })
+	os.WriteFile(filepath.Join(dir, "files", "config-9.json"), []byte(`{"nodes": 3}`), 0o644)
+	mustPanicWith(t, "wrong JSON type", func() { BuildConfig(9) })
+}
+
+// Any count other than 5, 7 or 9 reads files/config.json.
+func TestBuildConfigDefaultFile(t *testing.T) {
+	dir := t.TempDir()
+	os.Mkdir(filepath.Join(dir, "files"), 0o755)
+	os.WriteFile(filepath.Join(dir, "files", "config.json"), []byte(`{"nodes":[{"id":0,"address":"a:1"}]}`), 0o644)
+	chdir(t, dir)
+	if cfg := BuildConfig(3); len(cfg.Nodes) != 1 || cfg.Nodes[0].Address != "a:1" {
+		t.Fatalf("config = %+v", cfg)
+	}
+}
+
+// writeLocalConfig writes files/config-5.json in dir with five free loopback ports.
+func writeLocalConfig(t *testing.T, dir string) Config {
+	t.Helper()
+	nodes := testNodes(5)
+	for i := range nodes {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes[i].Address = ln.Addr().String()
+		ln.Close()
+	}
+	cfg := Config{Nodes: nodes}
+	data, _ := json.Marshal(cfg)
+	os.MkdirAll(filepath.Join(dir, "files"), 0o755)
+	if err := os.WriteFile(filepath.Join(dir, "files", "config-5.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestMakeClerkLoadsConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfg := writeLocalConfig(t, dir)
+	chdir(t, dir)
+	ck := MakeClerk(5)
+	if !reflect.DeepEqual(ck.config, cfg) || ck.opId != 1 || len(ck.servers) != 0 {
+		t.Fatalf("clerk = %+v", ck)
+	}
+}
+
+// MakeServer starts node id from the config on its configured port, with its
+// files under ./files; wg is released once Kill stops it.
+func TestMakeServerServesAndStops(t *testing.T) {
+	dir := t.TempDir()
+	cfg := writeLocalConfig(t, dir)
+	chdir(t, dir)
+	var wg deadlock.WaitGroup
+	wg.Add(1)
+	s := MakeServer(2, 0, 5, &wg)
+	killed := false
+	defer func() {
+		if !killed {
+			s.Kill()
+		}
+	}()
+	wd, _ := os.Getwd() // dir with symlinks resolved (/var -> /private/var on macOS)
+	if got := s.Proxy.kvServer.rf.persister.raftFile; got != filepath.Join(wd, "files", "raft_2") {
+		t.Fatalf("persister file %q, want it under %s", got, wd)
+	}
+	conn, err := net.Dial("tcp", cfg.Nodes[2].Address)
+	if err != nil {
+		t.Fatalf("server not listening on %s: %v", cfg.Nodes[2].Address, err)
+	}
+	conn.Close()
+	s.Proxy.PrintRfLogs()
+	s.Kill()
+	killed = true
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("wg not released after Kill")
+	}
+}
+
+func TestMakeServerRejectsBadAddress(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "files"), 0o755)
+	data, _ := json.Marshal(Config{Nodes: []Node{{Id: 0, Address: "no-port"}}})
+	os.WriteFile(filepath.Join(dir, "files", "config-5.json"), data, 0o644)
+	chdir(t, dir)
+	var wg deadlock.WaitGroup
+	mustPanicWith(t, "address without a port", func() { MakeServer(0, 0, 5, &wg) })
 }

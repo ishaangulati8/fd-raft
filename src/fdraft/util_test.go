@@ -16,7 +16,7 @@ func TestMinMax(t *testing.T) {
 }
 
 func TestRandRange(t *testing.T) {
-	for i := 0; i < 1000; i++ {
+	for range 1000 {
 		if v := RandRange(5, 8); v < 5 || v >= 8 {
 			t.Fatalf("RandRange(5,8) = %d", v)
 		}
@@ -25,7 +25,7 @@ func TestRandRange(t *testing.T) {
 
 func TestNrand(t *testing.T) {
 	seen := map[int64]bool{}
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		v := Nrand()
 		if v < 0 || v >= 1<<62 {
 			t.Fatalf("Nrand out of range: %d", v)
