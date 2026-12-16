@@ -23,11 +23,13 @@ type testCluster struct {
 	dead         []bool
 	batching     int
 	maxraftstate int
+	net          *faultNet // nil = plain TCP between nodes
 }
 
 type clusterOpts struct {
 	batching     int // 1 = leader sends entries from the batcher, as in the -bat- experiments
 	maxraftstate int // snapshot threshold in bytes; -1 disables snapshots
+	net          *faultNet
 }
 
 func newTestCluster(t *testing.T, n int) *testCluster {
@@ -38,7 +40,7 @@ func newTestClusterOpts(t *testing.T, n int, o clusterOpts) *testCluster {
 	t.Helper()
 	c := &testCluster{
 		t: t, nodes: testNodes(n), servers: make([]*Server, n), lns: make([]net.Listener, n),
-		dirs: make([]string, n), dead: make([]bool, n), batching: o.batching, maxraftstate: o.maxraftstate,
+		dirs: make([]string, n), dead: make([]bool, n), batching: o.batching, maxraftstate: o.maxraftstate, net: o.net,
 	}
 	for i := range c.nodes {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -73,6 +75,9 @@ func (c *testCluster) persister(i int) *Persister {
 
 func (c *testCluster) startServer(i int) {
 	c.servers[i] = newServer(i, c.batching, Config{Nodes: c.nodes}, c.persister(i), c.lns[i], c.maxraftstate)
+	if c.net != nil {
+		c.net.install(c.servers[i])
+	}
 	c.dead[i] = false
 	go c.servers[i].serve()
 }

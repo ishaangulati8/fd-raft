@@ -15,7 +15,8 @@ import (
 const (
 	// maxraftstate handed to the KV server; Raft recommends ~1 MB.
 	defaultMaxRaftState = 1000000
-	// Attempts per Call before reporting the peer unreachable.
+	// Attempts per Call or CallContext before reporting the peer unreachable.
+	// CallOnceContext does not use it.
 	maxCallAttempts = 5
 	// Backoff before retry n is (n + baseRetrySleep) ms.
 	baseRetrySleep = 5
@@ -24,7 +25,8 @@ const (
 	dialTimeout = 1 * time.Second
 	// A failed dial is shared with callers that queued behind it for this long,
 	// so they fail immediately instead of each dialling a dead peer in turn.
-	// Kept below the retry backoff so a Call's own retries still redial.
+	// Kept below the retry backoff so a Call's own retries still redial, and
+	// below the Raft senders' retry delays so theirs do too.
 	dialBackoff = 5 * time.Millisecond
 	// A single write to a peer that makes no progress for this long fails and
 	// breaks the connection. Without it, a blackholed peer fills the TCP send
@@ -205,6 +207,19 @@ func (s *Server) Call(id int, method string, args, reply any) bool {
 // request already on the wire cannot be recalled: its response may still be
 // decoded into reply later, so callers must not reuse reply after a cancel.
 func (s *Server) CallContext(ctx context.Context, id int, method string, args, reply any) bool {
+	return s.call(ctx, id, method, args, reply, false)
+}
+
+// CallOnceContext is CallContext for callers that run their own retry loop, so
+// the two layers' retries do not multiply. A failed dial is reported at once.
+// Only a failure on an already open connection is retried, once and without
+// backoff: it may just be stale because the peer restarted.
+func (s *Server) CallOnceContext(ctx context.Context, id int, method string, args, reply any) bool {
+	return s.call(ctx, id, method, args, reply, true)
+}
+
+// call implements CallContext and, if once is set, CallOnceContext.
+func (s *Server) call(ctx context.Context, id int, method string, args, reply any, once bool) bool {
 	p := (*s.peers.Load())[id]
 	if p == nil {
 		return false // not a peer in the current configuration
@@ -213,7 +228,7 @@ func (s *Server) CallContext(ctx context.Context, id int, method string, args, r
 		if ctx.Err() != nil {
 			return false
 		}
-		client, err := p.get()
+		client, reused, err := p.get()
 		if err == nil {
 			err = callWithContext(ctx, client, method, args, reply)
 			if err == nil {
@@ -238,6 +253,12 @@ func (s *Server) CallContext(ctx context.Context, id int, method string, args, r
 			}
 		} else if errors.Is(err, errPeerRemoved) {
 			return false // removed mid-call; retrying cannot succeed
+		}
+		if once {
+			if !reused || attempt > 1 {
+				return false
+			}
+			continue // the open connection was stale: redial now
 		}
 		if attempt == maxCallAttempts {
 			return false
@@ -359,32 +380,33 @@ func (c deadlineConn) Write(b []byte) (int, error) {
 }
 
 // get returns the shared connection, dialling one if there is none. Concurrent
-// callers wait for a single dial and share its result.
-func (p *peerConn) get() (*rpc.Client, error) {
+// callers wait for a single dial and share its result. reused reports that the
+// connection was already open rather than dialled by this call.
+func (p *peerConn) get() (c *rpc.Client, reused bool, err error) {
 	if c := p.client.Load(); c != nil {
-		return c, nil
+		return c, true, nil
 	}
 	p.dialMu.Lock()
 	defer p.dialMu.Unlock()
 	if p.closed {
-		return nil, errPeerRemoved
+		return nil, false, errPeerRemoved
 	}
 	if c := p.client.Load(); c != nil {
-		return c, nil // connected while we waited
+		return c, true, nil // connected while we waited
 	}
 	if p.lastDialErr != nil && time.Since(p.lastDialAt) < dialBackoff {
-		return nil, p.lastDialErr // a dial just failed; don't pile on
+		return nil, false, p.lastDialErr // a dial just failed; don't pile on
 	}
 	conn, err := p.dial(p.addr)
 	p.lastDialAt, p.lastDialErr = time.Now(), err
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Only dialMu holders install connections, after checking closed, so
 	// nothing can have raced us here and close cannot be undone.
-	c := rpc.NewClient(conn)
+	c = rpc.NewClient(conn)
 	p.client.Store(c)
-	return c, nil
+	return c, false, nil
 }
 
 // close permanently retires the peer and closes its connection.

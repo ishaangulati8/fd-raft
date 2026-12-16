@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	ewma "fd-raft/fdraft/ewma"
 )
 
 // ---------------------------------------------------------------------------
@@ -136,6 +138,7 @@ func TestPersistRoundTrip(t *testing.T) {
 	rf.LastIncludedIndex, rf.LastIncludedTerm = 3, 2
 	rf.LastKnownLeader = 4
 	rf.CommitQuorum = []int{1}
+	rf.CommitQuorumIndex, rf.CommitQuorumTerm = 6, 9
 	rf.Logs = append(makeLogs(4, 5, 8), Log{Term: 9, Index: 6, Type: NO_OP,
 		Configuration: NoOpEntry{LeaderId: 4, CommitQuorum: []int{1}}})
 	rf.persist()
@@ -146,7 +149,8 @@ func TestPersistRoundTrip(t *testing.T) {
 
 	if restored.CurrentTerm != 9 || restored.VotedFor != 4 ||
 		restored.LastIncludedIndex != 3 || restored.LastIncludedTerm != 2 ||
-		restored.LastKnownLeader != 4 || !reflect.DeepEqual(restored.CommitQuorum, []int{1}) {
+		restored.LastKnownLeader != 4 || !reflect.DeepEqual(restored.CommitQuorum, []int{1}) ||
+		restored.CommitQuorumIndex != 6 || restored.CommitQuorumTerm != 9 {
 		t.Fatalf("restored metadata mismatch: %+v", restored)
 	}
 	if !reflect.DeepEqual(restored.Logs, rf.Logs) {
@@ -398,6 +402,35 @@ func TestAppendEntriesNoOpUpdatesCommitQuorum(t *testing.T) {
 	if !reflect.DeepEqual(rf.CommitQuorum, []int{4}) {
 		t.Fatalf("CommitQuorum=%v, want [4]", rf.CommitQuorum)
 	}
+	if rf.CommitQuorumIndex != 1 || rf.CommitQuorumTerm != 1 {
+		t.Fatalf("commit quorum position=(%d,%d), want the no-op's (1,1)", rf.CommitQuorumIndex, rf.CommitQuorumTerm)
+	}
+}
+
+func TestBecomeFollowerVoteReset(t *testing.T) {
+	rf := newTestRaft(t, 5, 0)
+	rf.CurrentTerm, rf.role, rf.VotedFor = 3, Candidate, 0
+	rf.becomeFollower(3) // same term: the self-vote stands, or the node could vote twice
+	if rf.VotedFor != 0 {
+		t.Fatalf("same-term step-down cleared the vote: votedFor=%d", rf.VotedFor)
+	}
+	rf.becomeFollower(4) // new term: no vote cast yet
+	if rf.VotedFor != NULL_VALUE {
+		t.Fatalf("higher-term step-down kept a stale vote: votedFor=%d", rf.VotedFor)
+	}
+}
+
+// A vote from an old term must not block voting in a term entered through
+// AppendEntries (Rule E4 step 2 applies however the term was learnt).
+func TestAppendEntriesHigherTermClearsStaleVote(t *testing.T) {
+	rf := newTestRaft(t, 5, 0)
+	rf.CurrentTerm, rf.VotedFor = 2, 3
+	rf.AppendEntries(&AppendEntriesArgs{Term: 4, LeaderId: 1}, &AppendEntriesReply{})
+	reply := &RequestVoteReply{}
+	rf.RequestVote(&RequestVoteArgs{Term: 4, CandidateId: 2}, reply)
+	if !reply.VoteGranted {
+		t.Fatalf("vote for term 2 blocked a vote in term 4: votedFor=%d", rf.VotedFor)
+	}
 }
 
 func TestBecomeFollowerClearsLeaderState(t *testing.T) {
@@ -479,6 +512,7 @@ func TestCheckCommitMajority(t *testing.T) {
 	rf := newTestRaft(t, 5, 0)
 	rf.role, rf.CurrentTerm = Leader, 1
 	rf.Logs = makeLogs(1, 5, 1)
+	rf.persist()
 	rf.matchIndex = map[int]int{1: 5, 2: 5, 3: 0, 4: 0}
 	rf.checkCommit()
 	if rf.commitIndex != 5 {
@@ -491,6 +525,7 @@ func TestCheckCommitIgnoresOldTermEntries(t *testing.T) {
 	rf := newTestRaft(t, 5, 0)
 	rf.role, rf.CurrentTerm = Leader, 2
 	rf.Logs = makeLogs(1, 3, 1)
+	rf.persist()
 	rf.matchIndex = map[int]int{1: 3, 2: 3, 3: 3, 4: 3}
 	rf.checkCommit()
 	if rf.commitIndex != 0 {
@@ -504,6 +539,7 @@ func TestCheckCommitMajorityWithUnevenMatchIndex(t *testing.T) {
 	rf := newTestRaft(t, 5, 0)
 	rf.role, rf.CurrentTerm = Leader, 1
 	rf.Logs = makeLogs(1, 10, 1)
+	rf.persist()
 	rf.matchIndex = map[int]int{1: 10, 2: 9, 3: 0, 4: 0}
 	rf.checkCommit()
 	if rf.commitIndex != 9 {
@@ -515,6 +551,7 @@ func TestCheckCommitViaCommitQuorum(t *testing.T) {
 	rf := newTestRaft(t, 5, 0)
 	rf.role, rf.CurrentTerm = Leader, 1
 	rf.Logs = makeLogs(1, 5, 1)
+	rf.persist()
 	rf.CommitQuorum = []int{3}
 	rf.matchIndex = map[int]int{1: 0, 2: 0, 3: 5, 4: 0}
 	rf.checkCommit()
@@ -527,6 +564,7 @@ func TestCheckCommitPendingQuorumUsesMajority(t *testing.T) {
 	rf := newTestRaft(t, 5, 0)
 	rf.role, rf.CurrentTerm = Leader, 1
 	rf.Logs = makeLogs(1, 5, 1)
+	rf.persist()
 	rf.CommitQuorum = []int{3}
 	rf.pendingQuorumChange = true
 	rf.pendingQuorumChangeIndex = 5
@@ -545,6 +583,86 @@ func TestCheckCommitPendingQuorumUsesMajority(t *testing.T) {
 	}
 	if !reflect.DeepEqual(rf.CommitQuorum, []int{1}) || rf.pendingQuorumChange || rf.pendingQuorumChangeIndex != NULL_VALUE {
 		t.Fatalf("quorum change not finalised: quorum=%v pending=%v idx=%d", rf.CommitQuorum, rf.pendingQuorumChange, rf.pendingQuorumChangeIndex)
+	}
+	if rf.CommitQuorumIndex != 5 || rf.CommitQuorumTerm != 1 {
+		t.Fatalf("commit quorum position=(%d,%d), want the no-op's (5,1)", rf.CommitQuorumIndex, rf.CommitQuorumTerm)
+	}
+}
+
+// Entries 4 and 5 are in the leader's log but not yet saved (batching).
+func TestCheckCommitCountsLeaderOnlyWhenSaved(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		matchIndex map[int]int
+		want       int
+	}{
+		{"commit quorum needs the leader's copy", map[int]int{1: 0, 2: 0, 3: 5, 4: 0}, 3},
+		{"leader and two followers", map[int]int{1: 5, 2: 5, 3: 0, 4: 0}, 3},
+		{"majority of followers suffices", map[int]int{1: 5, 2: 5, 3: 5, 4: 0}, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rf := newTestRaft(t, 5, 0)
+			rf.role, rf.CurrentTerm = Leader, 1
+			rf.CommitQuorum = []int{3}
+			rf.Logs = makeLogs(1, 3, 1)
+			rf.persist()
+			rf.Logs = makeLogs(1, 5, 1)
+			rf.matchIndex = tc.matchIndex
+			rf.checkCommit()
+			if rf.commitIndex != tc.want {
+				t.Fatalf("commitIndex=%d before the save, want %d", rf.commitIndex, tc.want)
+			}
+			rf.persist()
+			rf.checkCommit()
+			if rf.commitIndex != 5 {
+				t.Fatalf("commitIndex=%d after the save, want 5", rf.commitIndex)
+			}
+		})
+	}
+}
+
+// A write dropped because the peer was killed must not count as saved.
+func TestPersistAfterKillIsNotDurable(t *testing.T) {
+	rf := newTestRaft(t, 5, 0)
+	rf.Logs = makeLogs(1, 3, 1)
+	rf.persist()
+	rf.Kill()
+	rf.Logs = makeLogs(1, 5, 1)
+	rf.persist()
+	if rf.durableIndex != 3 {
+		t.Fatalf("durableIndex=%d, want 3", rf.durableIndex)
+	}
+}
+
+// Saved entries can be replaced while this node follows another leader, so a
+// new leadership must not trust the old mark. Two nodes: becomeLeader then
+// appends no no-op, whose save would overwrite the mark anyway.
+func TestBecomeLeaderResetsDurableIndex(t *testing.T) {
+	rf := newTestRaft(t, 2, 0)
+	t.Cleanup(rf.Kill)
+	rf.Logs = makeLogs(1, 5, 1)
+	rf.persist()
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	rf.becomeLeader()
+	if rf.durableIndex != 0 {
+		t.Fatalf("durableIndex=%d, want 0", rf.durableIndex)
+	}
+}
+
+func TestLatencyScore(t *testing.T) {
+	rf := newTestRaft(t, 5, 0)
+	rf.ewmavgMap = map[int]EwmaEntry{1: {id: 1, avg: ewma.NewEWMA(0.5)}, 2: {id: 2, avg: ewma.NewEWMA(0.5)}}
+	rf.unansweredRPCCount = map[int]int{1: 0, 2: 1}
+	rf.ewmavgMap[1].addValue(60 * 1e6) // 60 ms, answers everything
+	rf.ewmavgMap[2].addValue(50 * 1e6) // 50 ms, but one RPC unanswered
+	// One unanswered RPC costs one RPC timeout (150 ms), so peer 2 ranks worse
+	// despite the lower average. Added as a raw count it would not have.
+	if rf.latencyScore(2) <= rf.latencyScore(1) {
+		t.Fatalf("score(2)=%v should exceed score(1)=%v", rf.latencyScore(2), rf.latencyScore(1))
+	}
+	if want := 50*1e6 + float64(RPC_TIMEOUT_DURATION.Nanoseconds()); rf.latencyScore(2) != want {
+		t.Fatalf("score(2)=%v, want %v", rf.latencyScore(2), want)
 	}
 }
 
@@ -702,6 +820,16 @@ func TestInstallSnapshot(t *testing.T) {
 			t.Fatalf("logs=%v, want 7..10", rf.Logs)
 		}
 	})
+	// Rule S5: if the entry at the snapshot's last index is from another term,
+	// the entries after it belong to a different history and must go too.
+	t.Run("discards conflicting suffix", func(t *testing.T) {
+		rf := newTestRaft(t, 5, 0)
+		rf.Logs = makeLogs(1, 10, 1)
+		rf.InstallSnapshot(&InstallSnapshotArgs{Term: 3, LastIncludedIndex: 6, LastIncludedTerm: 2, Data: []byte("s")}, &InstallSnapshotReply{})
+		if index, term := rf.getLastLogIndexAndTerm(); len(rf.Logs) != 0 || index != 6 || term != 2 {
+			t.Fatalf("log ends at index %d term %d with %d entries kept; want the snapshot's 6, 2 and none", index, term, len(rf.Logs))
+		}
+	})
 	t.Run("ignores older snapshot", func(t *testing.T) {
 		rf := newTestRaft(t, 5, 0)
 		rf.LastIncludedIndex = 10
@@ -716,6 +844,63 @@ func TestInstallSnapshot(t *testing.T) {
 		rf.InstallSnapshot(&InstallSnapshotArgs{Term: 1, LastIncludedIndex: 4, LastIncludedTerm: 1, Data: []byte("kv")}, &InstallSnapshotReply{})
 		if got := rf.persister.ReadSnapshot(); string(got) != "kv" {
 			t.Fatalf("persisted snapshot=%.24q (%d bytes), want \"kv\"", got, len(got))
+		}
+	})
+	// Rule C8/S4: the snapshot carries the leader's commit quorum and the log
+	// position it was announced at; the follower takes it only if that position
+	// is fresher than its own.
+	t.Run("adopts fresher commit quorum", func(t *testing.T) {
+		rf := newTestRaft(t, 5, 0)
+		rf.CommitQuorum, rf.CommitQuorumIndex, rf.CommitQuorumTerm = []int{2}, 3, 1
+		rf.InstallSnapshot(&InstallSnapshotArgs{Term: 2, LeaderId: 1, LastIncludedIndex: 10, LastIncludedTerm: 2, Data: []byte("s"),
+			CommitQuorum: []int{4}, CommitQuorumIndex: 8, CommitQuorumTerm: 2}, &InstallSnapshotReply{})
+		if !reflect.DeepEqual(rf.CommitQuorum, []int{4}) || rf.CommitQuorumIndex != 8 || rf.CommitQuorumTerm != 2 {
+			t.Fatalf("quorum=%v at (%d,%d), want [4] at (8,2)", rf.CommitQuorum, rf.CommitQuorumIndex, rf.CommitQuorumTerm)
+		}
+		restored := newTestRaft(t, 5, 0)
+		restored.readPersist(rf.persister.ReadRaftState())
+		if !reflect.DeepEqual(restored.CommitQuorum, []int{4}) || restored.CommitQuorumIndex != 8 {
+			t.Fatalf("adopted quorum not persisted: %v at %d", restored.CommitQuorum, restored.CommitQuorumIndex)
+		}
+	})
+	t.Run("keeps fresher local commit quorum", func(t *testing.T) {
+		rf := newTestRaft(t, 5, 0)
+		rf.CommitQuorum, rf.CommitQuorumIndex, rf.CommitQuorumTerm = []int{2}, 12, 2
+		rf.InstallSnapshot(&InstallSnapshotArgs{Term: 2, LeaderId: 1, LastIncludedIndex: 10, LastIncludedTerm: 2, Data: []byte("s"),
+			CommitQuorum: []int{4}, CommitQuorumIndex: 8, CommitQuorumTerm: 2}, &InstallSnapshotReply{})
+		if !reflect.DeepEqual(rf.CommitQuorum, []int{2}) || rf.CommitQuorumIndex != 12 {
+			t.Fatalf("older quorum from snapshot replaced a newer one: %v at %d", rf.CommitQuorum, rf.CommitQuorumIndex)
+		}
+	})
+	t.Run("adopts commit quorum even when snapshot is not needed", func(t *testing.T) {
+		rf := newTestRaft(t, 5, 0)
+		rf.LastIncludedIndex, rf.lastApplied = 10, 10
+		rf.InstallSnapshot(&InstallSnapshotArgs{Term: 1, LeaderId: 1, LastIncludedIndex: 10, LastIncludedTerm: 1,
+			CommitQuorum: []int{3}, CommitQuorumIndex: 4, CommitQuorumTerm: 1}, &InstallSnapshotReply{})
+		if !reflect.DeepEqual(rf.CommitQuorum, []int{3}) || rf.pendingSnapshot {
+			t.Fatalf("quorum=%v pending=%v, want [3] false", rf.CommitQuorum, rf.pendingSnapshot)
+		}
+	})
+	// The term is persistent state (§4.1): a term learnt from a snapshot the
+	// follower does not need must still reach disk before the reply.
+	t.Run("persists term when snapshot already installed", func(t *testing.T) {
+		rf := newTestRaft(t, 5, 0)
+		rf.CurrentTerm, rf.LastIncludedIndex, rf.lastApplied = 1, 10, 10
+		rf.InstallSnapshot(&InstallSnapshotArgs{Term: 5, LeaderId: 1, LastIncludedIndex: 10, LastIncludedTerm: 1}, &InstallSnapshotReply{})
+		restored := newTestRaft(t, 5, 0)
+		restored.readPersist(rf.persister.ReadRaftState())
+		if restored.CurrentTerm != 5 || restored.LastKnownLeader != 1 {
+			t.Fatalf("persisted term=%d leader=%d, want 5 and 1", restored.CurrentTerm, restored.LastKnownLeader)
+		}
+	})
+	// One vote per term (Rule E4): a candidate that learns of a same-term
+	// leader keeps its self-vote.
+	t.Run("same-term candidate keeps its vote", func(t *testing.T) {
+		rf := newTestRaft(t, 5, 0)
+		rf.CurrentTerm, rf.role, rf.VotedFor = 2, Candidate, 0
+		rf.InstallSnapshot(&InstallSnapshotArgs{Term: 2, LeaderId: 1, LastIncludedIndex: 4, LastIncludedTerm: 2, Data: []byte("s")}, &InstallSnapshotReply{})
+		if rf.role != Follower || rf.VotedFor != 0 {
+			t.Fatalf("role=%v votedFor=%d, want follower still voted for self", rf.role, rf.VotedFor)
 		}
 	})
 }

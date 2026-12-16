@@ -197,7 +197,7 @@ func TestPeerConnCoalescesFailedDials(t *testing.T) {
 	start := time.Now()
 	for range callers {
 		wg.Go(func() {
-			if c, err := p.get(); err == nil || c != nil {
+			if c, _, err := p.get(); err == nil || c != nil {
 				t.Errorf("get() = %v, %v; want error", c, err)
 			}
 		})
@@ -230,7 +230,7 @@ func TestPeerConnSharesOneConnection(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			clients[i], _ = p.get()
+			clients[i], _, _ = p.get()
 		}(i)
 	}
 	wg.Wait()
@@ -292,7 +292,7 @@ func TestSetPeersReconfiguration(t *testing.T) {
 		t.Fatal("added peer missing")
 	}
 	for name, p := range map[string]*peerConn{"removed": removed, "moved": moved} {
-		if _, err := p.get(); !errors.Is(err, errPeerRemoved) {
+		if _, _, err := p.get(); !errors.Is(err, errPeerRemoved) {
 			t.Errorf("%s peer get() err = %v, want errPeerRemoved", name, err)
 		}
 	}
@@ -322,7 +322,7 @@ func TestRemovedPeerIsNotRedialled(t *testing.T) {
 		t.Fatal("removed peer's connection was not closed")
 	}
 	start := time.Now()
-	if _, err := p.get(); !errors.Is(err, errPeerRemoved) {
+	if _, _, err := p.get(); !errors.Is(err, errPeerRemoved) {
 		t.Fatalf("get() err = %v, want errPeerRemoved", err)
 	}
 	if dials.Load() != 0 {
@@ -580,5 +580,77 @@ func TestCallDropsConnectionAfterRepeatedTimeouts(t *testing.T) {
 		if dropped := p.client.Load() == nil; dropped != (i == maxConsecutiveTimeouts) {
 			t.Fatalf("after %d timeouts: connection dropped = %v", i, dropped)
 		}
+	}
+}
+
+// countDials makes caller's peer 1 count its dials.
+func countDials(caller *Server) *atomic.Int32 {
+	dials := new(atomic.Int32)
+	p := caller.peer(1)
+	dial := p.dial
+	p.dial = func(addr string) (net.Conn, error) {
+		dials.Add(1)
+		return dial(addr)
+	}
+	return dials
+}
+
+func refuseDial(string) (net.Conn, error) { return nil, errors.New("connection refused") }
+
+func callOnce(caller *Server) bool {
+	return caller.CallOnceContext(context.Background(), 1, "Raft.RequestVote",
+		&RequestVoteArgs{Term: 1}, &RequestVoteReply{})
+}
+
+// The caller has its own retry loop, so a dead peer is dialled only once.
+func TestCallOnceDialsDeadPeerOnce(t *testing.T) {
+	caller := newCaller("unreachable")
+	caller.peer(1).dial = refuseDial
+	dials := countDials(caller)
+	if callOnce(caller) {
+		t.Fatal("call to unreachable peer succeeded")
+	}
+	if n := dials.Load(); n != 1 {
+		t.Fatalf("dialled %d times, want 1", n)
+	}
+}
+
+// A connection left over from before a peer restart costs one redial, not a
+// failed call.
+func TestCallOnceRedialsStaleConnection(t *testing.T) {
+	target := newTestServer(t)
+	go target.serve()
+	defer target.Kill()
+	caller := newCaller(target.listener.Addr().String())
+	defer caller.setPeers(nil)
+	dials := countDials(caller)
+	if !callOnce(caller) {
+		t.Fatal("first call failed")
+	}
+	caller.peer(1).client.Load().Close()
+	if !callOnce(caller) {
+		t.Fatal("call on a stale connection was not retried")
+	}
+	if n := dials.Load(); n != 2 {
+		t.Fatalf("dialled %d times, want 2", n)
+	}
+}
+
+func TestCallOnceStaleConnectionToDeadPeer(t *testing.T) {
+	target := newTestServer(t)
+	go target.serve()
+	defer target.Kill()
+	caller := newCaller(target.listener.Addr().String())
+	if !callOnce(caller) {
+		t.Fatal("first call failed")
+	}
+	caller.peer(1).client.Load().Close()
+	caller.peer(1).dial = refuseDial
+	dials := countDials(caller)
+	if callOnce(caller) {
+		t.Fatal("call to dead peer succeeded")
+	}
+	if n := dials.Load(); n != 1 {
+		t.Fatalf("redialled %d times, want 1", n)
 	}
 }

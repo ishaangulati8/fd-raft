@@ -55,6 +55,13 @@ const (
 	NO_OP
 )
 
+// FAST_FAILURE_RETRY_DELAY is the wait before resending after an RPC failed
+// outright rather than timing out. A crashed peer refuses connections
+// instantly, so this alone sets how often it is redialled and how fast
+// unansweredRPCCount reaches MAX_UNANSWERED_RPC. Declared on its own: a line
+// added above would shift the iota values stored in persisted logs.
+const FAST_FAILURE_RETRY_DELAY = 50 * time.Millisecond
+
 const (
 	Follower Role = iota
 	Candidate
@@ -86,7 +93,7 @@ type Raft struct {
 	reqSerialMap                                      map[int]int64
 	LastIncludedIndex, LastIncludedTerm               int
 	retry                                             bool
-	snapshotReqSerialMap                              map[int]int
+	snapshotSending                                   map[int]int // leader: peer -> term of the snapshot transfer running to it
 	snapshot                                          []byte
 	pendingSnapshot                                   bool
 	skipSnapshot                                      bool
@@ -94,6 +101,7 @@ type Raft struct {
 	pendingSnapshotLastTerm, pendingSnapshotLastIndex int
 	ewmavgMap                                         map[int]EwmaEntry
 	CommitQuorum                                      []int
+	CommitQuorumIndex, CommitQuorumTerm               int // log position of the entry CommitQuorum came from; 0,0 = none (spec §4.1)
 	pendingCommitQuorum                               []int
 	pendingQuorumChange                               bool
 	pendingQuorumChangeIndex                          int
@@ -104,6 +112,7 @@ type Raft struct {
 	persistSeq                                        uint64 // numbers persisted states in the order produced; see Persister.lastSeq
 	lastEncodedState                                  []byte // encoding that persistSeq numbers; an unchanged state keeps its number
 	fallbackIndex                                     int    // leader: highest index already broadcast by fallBackToMajority this term
+	durableIndex                                      int    // leader: last log index known to be in its own stable storage; see checkCommit
 }
 
 type Log struct {
@@ -151,6 +160,13 @@ type InstallSnapshotArgs struct {
 	LastIncludedIndex int
 	LastIncludedTerm  int
 	Data              []byte
+	// The leader's active commit quorum and the log position it was announced
+	// at (spec §6.3). The follower adopts it only if this position is fresher
+	// than its own (Rule C8/S4): the no-op that announced it may have been
+	// compacted out of the log the snapshot replaces.
+	CommitQuorum      []int
+	CommitQuorumIndex int
+	CommitQuorumTerm  int
 }
 
 type InstallSnapshotReply struct {
@@ -231,6 +247,8 @@ func (rf *Raft) encodedRaftState() []byte {
 	encoder.Encode(rf.LastIncludedTerm)
 	encoder.Encode(rf.LastKnownLeader)
 	encoder.Encode(rf.CommitQuorum)
+	encoder.Encode(rf.CommitQuorumIndex)
+	encoder.Encode(rf.CommitQuorumTerm)
 	encoder.Encode(rf.Logs)
 	return buffer.Bytes()
 }
@@ -252,11 +270,16 @@ func (rf *Raft) nextPersistedState() (uint64, []byte) {
 
 // persist writes Raft's persistent state to stable storage before returning,
 // while rf.mu is still held, so nothing can act on the new state before it is
-// written. The leader's own log entries need this: checkCommit counts the
-// leader as a replica.
+// written. It records how far the log is saved in durableIndex, which is what
+// lets checkCommit count the leader as a replica.
 func (rf *Raft) persist() {
 	seq, data := rf.nextPersistedState()
 	rf.persister.SaveRaftState(seq, data)
+	// A killed peer's write may have been dropped. Kill sets dead before it
+	// closes the persister, so checking after the write catches every case.
+	if !rf.killed() {
+		rf.durableIndex, _ = rf.getLastLogIndexAndTerm()
+	}
 }
 
 // persistAndUnlock encodes the state under rf.mu, releases rf.mu, then writes.
@@ -279,6 +302,7 @@ func (rf *Raft) readPersist(data []byte) {
 	decoder := labgob.NewDecoder(buffer)
 	var CurrentTerm, VotedFor, LastIncludedIndex, LastIncludedTerm, LastKnownLeader int
 	var CommitQuourm []int
+	var CommitQuorumIndex, CommitQuorumTerm int
 	var Logs []Log
 	if decoder.Decode(&VotedFor) != nil ||
 		decoder.Decode(&CurrentTerm) != nil ||
@@ -286,6 +310,8 @@ func (rf *Raft) readPersist(data []byte) {
 		decoder.Decode(&LastIncludedTerm) != nil ||
 		decoder.Decode(&LastKnownLeader) != nil ||
 		decoder.Decode(&CommitQuourm) != nil ||
+		decoder.Decode(&CommitQuorumIndex) != nil ||
+		decoder.Decode(&CommitQuorumTerm) != nil ||
 		decoder.Decode(&Logs) != nil {
 		panic("Decode Error")
 	}
@@ -296,6 +322,7 @@ func (rf *Raft) readPersist(data []byte) {
 	rf.LastIncludedTerm = LastIncludedTerm
 	rf.LastKnownLeader = LastKnownLeader
 	rf.CommitQuorum = CommitQuourm
+	rf.CommitQuorumIndex, rf.CommitQuorumTerm = CommitQuorumIndex, CommitQuorumTerm
 	rf.Logs = Logs
 	// lablog.Debug(rf.me, lablog.Persist, "Read Storage VotedFor: %d, CurrentTerm: %d, Logs: %v", rf.VotedFor, rf.CurrentTerm, rf.Logs)
 
@@ -461,6 +488,9 @@ func (rf *Raft) batcher() {
 			rf.newEntry = false
 			term := rf.CurrentTerm
 			rf.persist()
+			// A heartbeat or retry may have replicated these entries already;
+			// if so, this save was all their commit was waiting for.
+			rf.checkCommit()
 			rf.sendAppendEntries(term, COMMIT_QUORUM_ONLY)
 			rf.mu.Unlock()
 		} else {
@@ -564,7 +594,6 @@ func (rf *Raft) startElection() {
 			if rf.CurrentTerm < requestVoteReply.Term {
 				////////fmt.Println("Me ", rf.me, " becoming follower start election")
 				rf.becomeFollower(requestVoteReply.Term)
-				rf.VotedFor = -1
 				rf.resetElectionTimeout()
 				rf.persist()
 				rf.mu.Unlock()
@@ -638,7 +667,6 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	if rf.CurrentTerm < args.Term {
 		////////fmt.Println("Me ", rf.me, " becoming follower Request vote")
 		rf.becomeFollower(args.Term)
-		rf.VotedFor = -1
 	}
 	reply.Term = rf.CurrentTerm
 	if rf.VotedFor == -1 || rf.VotedFor == args.CandidateId {
@@ -669,12 +697,13 @@ func (rf *Raft) becomeLeader() {
 	rf.nextIndex = make(map[int]int)
 	rf.matchIndex = make(map[int]int)
 	rf.reqSerialMap = make(map[int]int64)
-	rf.snapshotReqSerialMap = make(map[int]int)
+	rf.snapshotSending = make(map[int]int)
 	rf.unansweredRPCCount = make(map[int]int)
 	rf.snapShotCache = make([]Log, 0)
 	rf.ewmavgMap = map[int]EwmaEntry{}
 	rf.LastKnownLeader = rf.me
 	rf.fallbackIndex = 0
+	rf.durableIndex = 0 // a value from an earlier leadership may cover entries since replaced
 	lastIndex, _ := rf.getLastLogIndexAndTerm()
 	for index := range rf.peers {
 		if index == rf.me {
@@ -683,7 +712,6 @@ func (rf *Raft) becomeLeader() {
 		rf.nextIndex[index] = lastIndex + 1
 		rf.matchIndex[index] = 0
 		rf.reqSerialMap[index] = 0
-		rf.snapshotReqSerialMap[index] = 0
 		rf.unansweredRPCCount[index] = 0
 		rf.ewmavgMap[index] = EwmaEntry{
 			id:  index,
@@ -904,7 +932,7 @@ send:
 				}
 			}
 			rf.mu.Unlock()
-			time.Sleep(20 * time.Millisecond)
+			time.Sleep(FAST_FAILURE_RETRY_DELAY)
 			goto send
 			// return
 		}
@@ -912,7 +940,6 @@ send:
 		//  || rf.reqSerialMap[peer] != i
 		if reply.Term > rf.CurrentTerm {
 			rf.becomeFollower(reply.Term)
-			rf.VotedFor = -1
 			rf.persist()
 			rf.resetElectionTimeout()
 			rf.mu.Unlock()
@@ -1015,7 +1042,15 @@ func (rf *Raft) findLastEntryForXTerm(term, index int) int {
 	return NULL_VALUE
 }
 
-// TODO: Test
+// checkCommit advances commitIndex to the last entry of this term held by the
+// whole commit quorum or by a majority. Call with rf.mu held.
+//
+// The leader counts as a holder only up to durableIndex: with batching, Start
+// leaves entries unsaved until the batcher runs, and a heartbeat or retry can
+// replicate them first. The commit quorum path always needs the leader's copy,
+// because the election rule accepts the last leader's vote in place of a
+// quorum member's, so the last leader must still have the entry after a crash.
+//
 // TODO: DO the check in a new go routine?
 func (rf *Raft) checkCommit() {
 	// if pending commit quorum -> use majority commit
@@ -1025,8 +1060,12 @@ func (rf *Raft) checkCommit() {
 		commitQuorumSatisfied := false
 		index := v.Index
 		term := v.Term
-		count := 1
-		if !rf.pendingQuorumChange && len(rf.CommitQuorum) > 0 {
+		leaderSaved := rf.durableIndex >= index
+		count := 0
+		if leaderSaved {
+			count = 1
+		}
+		if leaderSaved && !rf.pendingQuorumChange && len(rf.CommitQuorum) > 0 {
 			// check match index of the commit quorum if it
 			// //fmt.Println("Checking commit quorum for commit")
 			quorumCount := 0
@@ -1058,6 +1097,8 @@ func (rf *Raft) checkCommit() {
 			if rf.pendingQuorumChange && rf.pendingQuorumChangeIndex != NULL_VALUE && index >= rf.pendingQuorumChangeIndex {
 				//fmt.Println("Pending Commit quorum: ", rf.pendingCommitQuorum)
 				rf.CommitQuorum = rf.pendingCommitQuorum
+				// The no-op was appended in this term, and a leader keeps its term.
+				rf.CommitQuorumIndex, rf.CommitQuorumTerm = rf.pendingQuorumChangeIndex, rf.CurrentTerm
 				rf.pendingQuorumChange = false
 				rf.pendingQuorumChangeIndex = NULL_VALUE
 				rf.pendingCommitQuorum = make([]int, 0)
@@ -1079,7 +1120,7 @@ func (rf *Raft) checkCommit() {
 
 // Actual RPC call for AppendEntries.
 func (rf *Raft) sendAppendEntry(ctx context.Context, server int, args *AppendEntriesArgs, reply *AppendEntriesReply) bool {
-	ok := rf.rpcServer.CallContext(ctx, server, "Raft.AppendEntries", args, reply)
+	ok := rf.rpcServer.CallOnceContext(ctx, server, "Raft.AppendEntries", args, reply)
 	return ok
 }
 
@@ -1243,6 +1284,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 			////fmt.Println("NO_OP entry: ", entry)
 			no_op := entry.Configuration
 			rf.CommitQuorum = no_op.CommitQuorum
+			rf.CommitQuorumIndex, rf.CommitQuorumTerm = entry.Index, entry.Term
 		}
 		// rf.Logs = append(rf.Logs, entry)
 	}
@@ -1264,9 +1306,14 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 
 }
 
+// becomeFollower moves to term as a follower. The vote belongs to a term, so it
+// is cleared only when the term increases (Rule E4 step 2); a candidate that
+// steps down within its own term keeps its self-vote, or it could vote twice
+// in that term.
 func (rf *Raft) becomeFollower(term int) {
-	////////fmt.Println("Me", rf.me, " becoming follower, current term", rf.CurrentTerm, " incoming term ", term)
-	// rf.VotedFor = -1
+	if term > rf.CurrentTerm {
+		rf.VotedFor = NULL_VALUE
+	}
 	rf.CurrentTerm = term
 	rf.role = Follower
 	rf.matchIndex = nil
@@ -1360,20 +1407,51 @@ func (rf *Raft) committer() {
 * Snapshot Region
  */
 
+// installSnapshotSender brings peer up to this leader's snapshot. Every
+// heartbeat to a peer that needs one calls it, so it does nothing while an
+// earlier transfer to that peer is still running: a snapshot can take longer
+// to send than the heartbeat interval, and the copies would pile up.
 func (rf *Raft) installSnapshotSender(term, peer int) {
+	rf.mu.Lock()
+	// The term check lets a new leadership start its own transfer while one
+	// from an earlier term has yet to notice that it is over.
+	if rf.role != Leader || rf.CurrentTerm != term || rf.snapshotSending[peer] == term {
+		rf.mu.Unlock()
+		return
+	}
+	rf.snapshotSending[peer] = term
+	rf.mu.Unlock()
+
+	installed := rf.transferSnapshot(term, peer)
+
+	rf.mu.Lock()
+	if rf.snapshotSending[peer] == term {
+		delete(rf.snapshotSending, peer)
+	}
+	rf.mu.Unlock()
+	if installed {
+		go rf.appendEntrySender(term, peer) // the entries after the snapshot
+	}
+}
+
+// transferSnapshot sends the snapshot until peer has it, and reports whether
+// it was installed. It gives up when the peer no longer needs it, rejects it,
+// or this node stops leading term. Each attempt sends the latest snapshot.
+func (rf *Raft) transferSnapshot(term, peer int) bool {
+retry:
 	rf.mu.Lock()
 	// Only leaders send the install snapshot rpc,
 	// The routine can be scheduled later than expected. so check the term.
 	if rf.role != Leader || rf.CurrentTerm != term || rf.killed() {
 		rf.mu.Unlock()
-		return
+		return false
 	}
 	//fmt.Println(rf.me, " Sending snapshot to the follower ", peer)
 	nextIndex := rf.nextIndex[peer]
 	if nextIndex > rf.LastIncludedIndex {
 		// snapshot was already installed
 		rf.mu.Unlock()
-		return
+		return false
 	}
 	args := new(InstallSnapshotArgs)
 	args.Term = rf.CurrentTerm
@@ -1381,11 +1459,10 @@ func (rf *Raft) installSnapshotSender(term, peer int) {
 	args.LastIncludedIndex = rf.LastIncludedIndex
 	args.LastIncludedTerm = rf.LastIncludedTerm
 	args.Data = rf.persister.ReadSnapshot()
-	index := rf.snapshotReqSerialMap[peer] + 1
-	rf.snapshotReqSerialMap[peer] = index
+	args.CommitQuorum = append([]int(nil), rf.CommitQuorum...)
+	args.CommitQuorumIndex, args.CommitQuorumTerm = rf.CommitQuorumIndex, rf.CommitQuorumTerm
 	rf.mu.Unlock()
 	lablog.Debug(rf.me, lablog.Snap, "Sending install snapshot to the follower %d, with LastIncludedIndex %d and LastIncluded Term %d", peer, args.LastIncludedIndex, args.LastIncludedTerm)
-retry:
 	startTime := time.Now()
 	// Per attempt, as in appendEntrySender: a fresh reply (an abandoned attempt
 	// may still decode into its own), a buffered result channel, and a context
@@ -1403,10 +1480,6 @@ retry:
 			rf.ewmavgMap[peer].addValue(float64(1500 * 1000000)) // max timeout value -> higher ewma.
 			rf.sendWakeOnQuorumChangeChannel(peer)
 		}
-		if rf.role != Leader || rf.CurrentTerm != term || rf.snapshotReqSerialMap[peer] > index || rf.nextIndex[peer] > rf.LastIncludedIndex {
-			rf.mu.Unlock()
-			return
-		}
 		rf.mu.Unlock()
 		//fmt.Println(rf.me, " retrying snapshot for the follower ", peer)
 		time.Sleep(20 * time.Millisecond)
@@ -1417,7 +1490,7 @@ retry:
 		if args.Term != rf.CurrentTerm || rf.role != Leader {
 			// stale request or leadership has passed.
 			rf.mu.Unlock()
-			return
+			return false
 		}
 		if !ok {
 			// update the counter
@@ -1428,32 +1501,27 @@ retry:
 			rf.ewmavgMap[peer].addValue(float64(1500 * 1000000)) // max timeout value -> higher ewma.
 			if !rf.retry {
 				rf.mu.Unlock()
-				return
+				return false
 			}
 
 			rf.unansweredRPCCount[peer] = rf.unansweredRPCCount[peer] + 1
 			rf.sendWakeOnQuorumChangeChannel(peer)
-			if rf.snapshotReqSerialMap[peer] > index || rf.nextIndex[peer] > rf.LastIncludedIndex {
-				rf.mu.Unlock()
-				return
-			}
 			rf.mu.Unlock()
-			time.Sleep(20 * time.Millisecond)
+			time.Sleep(FAST_FAILURE_RETRY_DELAY)
 			goto retry
 		}
 		if reply.Term > rf.CurrentTerm {
 			rf.becomeFollower(reply.Term)
-			rf.VotedFor = -1
 			rf.persist()
 			rf.resetElectionTimeout()
 			rf.mu.Unlock()
-			return
+			return false
 		}
 
 		rf.ewmavgMap[peer].addValue(float64(time.Since(startTime).Nanoseconds()))
 		if !reply.Success {
 			rf.mu.Unlock()
-			return
+			return false
 		}
 		// update match and next index
 		nextIndex, matchIndex := rf.nextIndex[peer], rf.matchIndex[peer]
@@ -1461,15 +1529,17 @@ retry:
 		rf.matchIndex[peer] = max(matchIndex, args.LastIncludedIndex)
 		lablog.Debug(rf.me, lablog.Snap, "Install Snapshot successful for the follower %d, next index %d and match index %d", peer, rf.nextIndex[peer], rf.matchIndex[peer])
 		rf.mu.Unlock()
-		go rf.appendEntrySender(rf.CurrentTerm, peer)
-
+		return true
 	}
 }
 
 // args *AppendEntriesArgs, reply *AppendEntriesReply
 func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapshotReply) {
 	rf.mu.Lock()
-	defer rf.mu.Unlock()
+	// Runs last: term, vote and leader changes are written before the reply is
+	// sent, on every path. SaveStateAndSnapshot below already wrote the full
+	// install path's state, and an unchanged state costs no second write.
+	defer rf.persistAndUnlock()
 	a, b := rf.getLastLogIndexAndTerm()
 	lablog.Debug(rf.me, lablog.Snap, "Got install snapshot request from the leader with lastIncludedIndex %d and LastIncludedIndex %d, my lastIndex %d and lastTerm %d", args.LastIncludedIndex, args.LastIncludedTerm, a, b)
 	reply.Term = rf.CurrentTerm
@@ -1479,14 +1549,18 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 	}
 	defer rf.resetElectionTimeout()
 	if args.Term > rf.CurrentTerm || (args.Term == rf.CurrentTerm && rf.role != Follower) {
-		if rf.role != Follower {
-			rf.VotedFor = -1
-		}
 		rf.becomeFollower(args.Term)
 	}
 	reply.Term = rf.CurrentTerm
 	rf.LeaderId = args.LeaderId
 	rf.LastKnownLeader = args.LeaderId
+	// Rule C8/S4: take the leader's commit quorum if it was announced later
+	// than the one we hold. Done even when the snapshot itself is not needed:
+	// the no-op may be gone from both logs, so this is the only way to learn it.
+	if rf.commitQuorumFresher(args.CommitQuorumTerm, args.CommitQuorumIndex) {
+		rf.CommitQuorum = append([]int(nil), args.CommitQuorum...)
+		rf.CommitQuorumIndex, rf.CommitQuorumTerm = args.CommitQuorumIndex, args.CommitQuorumTerm
+	}
 
 	if args.LastIncludedIndex <= rf.LastIncludedIndex || args.LastIncludedIndex <= rf.lastApplied {
 		// already snapshotted till index args.LastIncludedIndex.
@@ -1497,10 +1571,14 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 	// remove the log up to the index in the req
 	// persist the snapshot and the state to disk
 	// send wake on the conditional variable.
+	// Rule S5: entries after the snapshot are kept only if our entry at its last
+	// index is the one it covers. If that is from another term, what follows
+	// belongs to a history the cluster abandoned.
 	lastIndex, _ := rf.getLastLogIndexAndTerm()
-	if args.LastIncludedIndex >= lastIndex {
+	if args.LastIncludedIndex >= lastIndex ||
+		rf.Logs[args.LastIncludedIndex-rf.LastIncludedIndex-1].Term != args.LastIncludedTerm {
 		rf.Logs = make([]Log, 0)
-		lablog.Debug(rf.me, lablog.Snap, "Discarding whole logs as args.LastIncludedIndex %d >= LastLogIndex %d", args.LastIncludedIndex, lastIndex)
+		lablog.Debug(rf.me, lablog.Snap, "Discarding whole log: args.LastIncludedIndex %d, LastLogIndex %d", args.LastIncludedIndex, lastIndex)
 	} else {
 		// discard entries through the index args.LastIncluded index and keep the entries proceeding it.
 		i := 0
@@ -1521,7 +1599,6 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 	rf.pendingSnapshotLastTerm = args.LastIncludedTerm
 	rf.commitIndex = max(rf.commitIndex, args.LastIncludedIndex)
 	rf.lastApplied = args.LastIncludedIndex
-	// rf.CommitQuorum = args.CommitQuorum
 	lablog.Debug(rf.me, lablog.Snap, "Install snapshot successful, LastIncludedIndex %d, LastIncludedTerm %d, CommitIndex %d, and LastAppliedIndex %d", rf.LastIncludedIndex, rf.LastIncludedTerm, rf.commitIndex, rf.lastApplied)
 	seq, encodedState := rf.nextPersistedState()
 	rf.persister.SaveStateAndSnapshot(seq, encodedState, args.Data)
@@ -1529,8 +1606,18 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 	reply.Success = true
 }
 
+// commitQuorumFresher reports whether a commit quorum announced at (term,
+// index) is newer than the one this node holds. Log positions are ordered by
+// term, then index, as in Raft's log comparison.
+func (rf *Raft) commitQuorumFresher(term, index int) bool {
+	if term != rf.CommitQuorumTerm {
+		return term > rf.CommitQuorumTerm
+	}
+	return index > rf.CommitQuorumIndex
+}
+
 func (rf *Raft) sendInstallSnapshot(ctx context.Context, server int, args *InstallSnapshotArgs, reply *InstallSnapshotReply) bool {
-	ok := rf.rpcServer.CallContext(ctx, server, "Raft.InstallSnapshot", args, reply)
+	ok := rf.rpcServer.CallOnceContext(ctx, server, "Raft.InstallSnapshot", args, reply)
 	return ok
 }
 
@@ -1580,7 +1667,7 @@ func (rf *Raft) quorumAdapter() {
 			}
 			var newCommitQuorum []int
 			sort.Slice(heap, func(i, j int) bool {
-				return (heap[i].getAvg() + float64(rf.unansweredRPCCount[heap[i].id])) < (heap[j].getAvg() + float64(rf.unansweredRPCCount[heap[j].id]))
+				return rf.latencyScore(heap[i].id) < rf.latencyScore(heap[j].id)
 			})
 			for i := 0; i < COMMIT_QUORUM_SIZE && i < len(heap); i++ {
 				newCommitQuorum = append(newCommitQuorum, heap[i].id)
@@ -1624,6 +1711,16 @@ func (rf *Raft) quorumAdapter() {
 		rf.mu.Unlock()
 
 	}
+}
+
+// latencyScore ranks a follower for commit-quorum selection (Rule C3, checklist
+// item 10): its response-time EWMA in nanoseconds, plus one RPC timeout for
+// every RPC it has left unanswered in a row. Lower is better. The count is
+// scaled to time: added raw, as before, a count of a few units against an
+// average of tens of milliseconds never changed the order.
+func (rf *Raft) latencyScore(peer int) float64 {
+	penalty := float64(rf.unansweredRPCCount[peer]) * float64(RPC_TIMEOUT_DURATION.Nanoseconds())
+	return rf.ewmavgMap[peer].getAvg() + penalty
 }
 
 func checkSliceEquals(first, second []int) bool {

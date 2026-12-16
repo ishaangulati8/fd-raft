@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/rpc"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -129,7 +130,7 @@ func newScriptedLeader(t *testing.T, p *scriptedPeer) *Raft {
 	rf.rpcServer.setPeers([]Node{{Id: 0}, {Id: 1, Address: p.addr}})
 	rf.CurrentTerm, rf.role, rf.LeaderId = 1, Leader, 0
 	rf.reqSerialMap = map[int]int64{1: 0}
-	rf.snapshotReqSerialMap = map[int]int{1: 0}
+	rf.snapshotSending = map[int]int{}
 	rf.unansweredRPCCount = map[int]int{1: 0}
 	rf.ewmavgMap = map[int]EwmaEntry{1: {id: 1, avg: ewma.NewEWMA(0.785)}}
 	rf.snapShotCache = make([]Log, 0)
@@ -178,6 +179,26 @@ func TestInstallSnapshotSenderSuccessAdvancesPeer(t *testing.T) {
 		appends, _ := p.calls()
 		return appends > 0
 	})
+}
+
+// The request carries the leader's active commit quorum and the log position
+// it was announced at (spec §6.3), so a follower whose log no longer holds the
+// announcing no-op can still learn it.
+func TestInstallSnapshotSenderCarriesCommitQuorum(t *testing.T) {
+	p := newScriptedPeer(t, 1)
+	var got InstallSnapshotArgs
+	p.snapQueue = append(p.snapQueue, func(a *InstallSnapshotArgs, r *InstallSnapshotReply) error {
+		got = *a
+		r.Term, r.Success = 1, true
+		return nil
+	})
+	rf := newScriptedLeader(t, p)
+	withSnapshot(rf)
+	rf.CommitQuorum, rf.CommitQuorumIndex, rf.CommitQuorumTerm = []int{1}, 7, 1
+	rf.installSnapshotSender(1, 1)
+	if !reflect.DeepEqual(got.CommitQuorum, []int{1}) || got.CommitQuorumIndex != 7 || got.CommitQuorumTerm != 1 {
+		t.Fatalf("request carried quorum %v at (%d,%d), want [1] at (7,1)", got.CommitQuorum, got.CommitQuorumIndex, got.CommitQuorumTerm)
+	}
 }
 
 func TestInstallSnapshotSenderHigherTermStepsDown(t *testing.T) {
@@ -493,5 +514,143 @@ func TestStartElectionIgnoresStaleVoteReply(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if role, term := rf.roleAndTerm(); role == Leader || term != 9 {
 		t.Fatalf("stale vote changed state: role %v term %d", role, term)
+	}
+}
+
+// Against a peer that refuses connections, the sender's loop is the only retry
+// layer: one dial per attempt, each counted as one unanswered RPC, paced by
+// FAST_FAILURE_RETRY_DELAY.
+func TestAppendEntrySenderPacesRefusedPeer(t *testing.T) {
+	rf := newScriptedLeader(t, newScriptedPeer(t, 1))
+	rf.rpcServer.peer(1).dial = refuseDial
+	dials := countDials(rf.rpcServer)
+	_, term := rf.roleAndTerm()
+
+	done := make(chan struct{})
+	start := time.Now()
+	go func() { rf.appendEntrySender(term, 1); close(done) }()
+	time.Sleep(10 * FAST_FAILURE_RETRY_DELAY)
+	rf.mu.Lock()
+	rf.role = Follower // stops the sender
+	failures := rf.unansweredRPCCount[1]
+	rf.mu.Unlock()
+	<-done
+
+	n := int(dials.Load())
+	if limit := int(time.Since(start)/FAST_FAILURE_RETRY_DELAY) + 1; n < 2 || n > limit {
+		t.Fatalf("dialled %d times, want 2 to %d", n, limit)
+	}
+	// The attempt in flight when the sender was stopped may go uncounted.
+	if n != failures && n != failures+1 {
+		t.Fatalf("%d dials but %d unanswered RPCs; want one each", n, failures)
+	}
+}
+
+// Every heartbeat to a peer that needs a snapshot asks for one. While a
+// transfer is running, that must not start further copies of it.
+func TestInstallSnapshotSenderSendsOneCopyAtATime(t *testing.T) {
+	p := newScriptedPeer(t, 1)
+	release := make(chan struct{})
+	slow := func(_ *InstallSnapshotArgs, r *InstallSnapshotReply) error {
+		<-release
+		r.Term, r.Success = 1, true
+		return nil
+	}
+	for range 5 {
+		p.snapQueue = append(p.snapQueue, slow)
+	}
+	rf := newScriptedLeader(t, p)
+	withSnapshot(rf)
+	for range 5 { // five heartbeats during one transfer
+		go rf.appendEntrySender(1, 1)
+		time.Sleep(20 * time.Millisecond)
+	}
+	_, snaps := p.calls()
+	close(release)
+	if snaps != 1 {
+		t.Errorf("%d copies of the snapshot in flight, want 1", snaps)
+	}
+	waitFor(t, 2*time.Second, "snapshot to be acknowledged", func() bool {
+		_, match := rf.peerIndexes(1)
+		return match >= 10
+	})
+
+	// The finished transfer must not block a later one.
+	rf.mu.Lock()
+	rf.nextIndex[1] = 3
+	rf.mu.Unlock()
+	before := snaps
+	go rf.appendEntrySender(1, 1)
+	waitFor(t, 2*time.Second, "a second transfer", func() bool {
+		_, n := p.calls()
+		return n > before
+	})
+}
+
+// A retry sends the leader's current snapshot, not the one it first tried.
+func TestInstallSnapshotSenderRetrySendsLatestSnapshot(t *testing.T) {
+	p := newScriptedPeer(t, 1)
+	rf := newScriptedLeader(t, p)
+	withSnapshot(rf)
+	p.snapQueue = append(p.snapQueue, func(*InstallSnapshotArgs, *InstallSnapshotReply) error {
+		rf.mu.Lock()
+		rf.lastApplied = 12
+		rf.mu.Unlock()
+		rf.Snapshot(12, []byte("newer"))
+		return errScripted
+	})
+	rf.installSnapshotSender(1, 1)
+	if _, match := rf.peerIndexes(1); match != 12 {
+		t.Fatalf("matchIndex %d after retry, want 12 from the newer snapshot", match)
+	}
+}
+
+// savedLastIndex returns the last log index a restart of rf would recover.
+func savedLastIndex(t *testing.T, rf *Raft) int {
+	t.Helper()
+	restarted := newTestRaft(t, len(rf.peers), rf.me)
+	restarted.readPersist(rf.persister.ReadRaftState())
+	last, _ := restarted.getLastLogIndexAndTerm()
+	return last
+}
+
+// With batching, Start leaves the entry unsaved until the batcher next runs,
+// and a heartbeat or retry can replicate it before then. The quorum member's
+// ack must not commit it yet: if the leader crashed, only that member would
+// hold a committed entry, and four nodes without it could elect a leader.
+func TestBatchingCommitWaitsForLeaderSave(t *testing.T) {
+	p := newScriptedPeer(t, 1)
+	rf := newScriptedLeader(t, p)
+	rf.mu.Lock()
+	rf.persist()
+	rf.batching = 1
+	rf.nextIndex[1] = 1
+	rf.CommitQuorum = []int{1}
+	rf.mu.Unlock()
+
+	index, _, _ := rf.Start("x")
+	rf.appendEntrySender(1, 1) // as a heartbeat would; returns once peer 1 acked
+
+	rf.mu.Lock()
+	if match := rf.matchIndex[1]; match != index {
+		t.Errorf("peer 1 match index %d, want %d", match, index)
+	}
+	if saved := savedLastIndex(t, rf); rf.commitIndex >= index && saved < index {
+		t.Errorf("committed index %d but the leader has saved only up to %d", rf.commitIndex, saved)
+	}
+	rf.mu.Unlock()
+
+	// The ack came first, so the save itself has to commit the entry: with the
+	// peer gone, no later reply can do it.
+	rf.rpcServer.setPeers(nil)
+	go rf.batcher()
+	t.Cleanup(rf.Kill)
+	waitFor(t, 2*time.Second, "entry to commit once saved", func() bool {
+		rf.mu.Lock()
+		defer rf.mu.Unlock()
+		return rf.commitIndex >= index
+	})
+	if saved := savedLastIndex(t, rf); saved < index {
+		t.Fatalf("committed index %d but the leader has saved only up to %d", index, saved)
 	}
 }
