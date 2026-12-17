@@ -7,6 +7,7 @@
 *.dll
 *.so
 *.dylib
+*.ua/*
 
 # Test binary, built with `go test -c`
 *.test
@@ -20,5 +21,8 @@
 # Go workspace file
 go.work
 
-raft_*
-snapshot_*
+raft_[0-9]*
+snapshot_[0-9]*
+
+# Binary built by `go build` in src/
+/src/fd-raft

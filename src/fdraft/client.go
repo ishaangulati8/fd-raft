@@ -1,9 +1,17 @@
 package fdraft
 
 import (
+	"context"
 	"net/rpc"
 	"time"
 )
+
+// clerkCallTimeout bounds one Clerk RPC. The KV handler waits as long as its
+// node believes it leads, so without it a client can hang on an isolated or
+// hung leader. Far above normal latency; on expiry the Clerk tries the next
+// server, and a retry reuses the OpId, so a request that did go through is
+// not applied twice.
+const clerkCallTimeout = 2 * time.Second
 
 type Clerk struct {
 	servers map[int]*rpc.Client
@@ -105,18 +113,35 @@ func (ck *Clerk) Append(key string, value string) {
 	ck.PutAppend(key, value, opAppend)
 }
 
-func (ck *Clerk) Call(id int, method string, args, reply interface{}) bool {
-	node, ok := ck.servers[id]
+// Call sends one RPC to server id, dialling it if needed. It gives up after
+// clerkCallTimeout. A connection that broke or did not answer in time is
+// closed and forgotten, so the next call to that server dials afresh; an
+// error returned by the handler leaves the connection in use.
+func (ck *Clerk) Call(id int, method string, args, reply any) bool {
+	client, ok := ck.servers[id]
 	if !ok {
-		p, _ := ck.config.GetAtIndex(id)
-		client, err := rpc.Dial("tcp", p.Address)
-		if err == nil {
-			ck.servers[id] = client
-			node = client
-		} else {
+		node, err := ck.config.GetAtIndex(id)
+		if err != nil {
 			return false
 		}
+		conn, err := dialTCP(node.Address) // bounded by dialTimeout and writeTimeout
+		if err != nil {
+			return false
+		}
+		client = rpc.NewClient(conn)
+		ck.servers[id] = client
 	}
-	err := node.Call(method, args, reply)
-	return err == nil
+	ctx, cancel := context.WithTimeout(context.Background(), clerkCallTimeout)
+	defer cancel()
+	// Callers pass a fresh reply per call: an abandoned call may still
+	// decode a late response into its own reply.
+	err := callWithContext(ctx, client, method, args, reply)
+	if err == nil {
+		return true
+	}
+	if _, ok := err.(rpc.ServerError); !ok {
+		client.Close()
+		delete(ck.servers, id)
+	}
+	return false
 }

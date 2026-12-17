@@ -90,14 +90,14 @@ func main() {
 
 		var wg deadlock.WaitGroup
 		var ck []*fdraft.Clerk
-		for i := 0; i < threadCount; i++ {
+		for range threadCount {
 			ck = append(ck, fdraft.MakeClerk(nodeCount))
 		}
 
 		// warm-up of clients and consensus module.
 		fmt.Println("Starting warm up")
-		for i := 0; i < threadCount; i++ {
-			for j := 0; j < 10; j++ {
+		for i := range threadCount {
+			for j := range 10 {
 				key := fmt.Sprintf("%d_%d_Test_Key", i, j)
 				value := fmt.Sprintf("%d_%dTest_Value", i, j)
 				ck[i].Put(key, value)
@@ -111,7 +111,7 @@ func main() {
 			go func(count int, client *fdraft.Clerk, wg *deadlock.WaitGroup) {
 				defer wg.Done()
 				lastKey := ""
-				for j := 0; j < count; j++ {
+				for j := range count {
 					if j%2 == 1 {
 						// even put
 						key := fmt.Sprintf("Key: %d", j)
@@ -140,7 +140,7 @@ func Test() {
 	var wg deadlock.WaitGroup
 
 	var servers [5]*fdraft.Server
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		wg.Add(1)
 		servers[i] = fdraft.MakeServer(i, 0, 5, &wg)
 	}
@@ -149,7 +149,7 @@ func Test() {
 	leader := -1
 
 	for leader == -1 {
-		for j := 0; j < 5; j++ {
+		for j := range 5 {
 			fmt.Println("Leader Id", servers[j].Proxy.GetLeaderId())
 			if servers[j].Proxy.GetLeaderId() != -1 {
 				leader = servers[j].Proxy.GetLeaderId()
@@ -157,12 +157,12 @@ func Test() {
 		}
 	}
 	var ck [5]*fdraft.Clerk
-	for i := 0; i < len(ck); i++ {
+	for i := range len(ck) {
 		ck[i] = fdraft.MakeClerk(5)
 
 	}
 
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		key := fmt.Sprintf("Key: %d", i)
 		value := fmt.Sprintf("Value: %d", i)
 		ck[0].Put(key, value)
@@ -175,11 +175,11 @@ func Test() {
 	start := time.Now().UnixNano()
 	var counter atomic.Int64
 	counter.Store(0)
-	for i := 0; i < len(ck); i++ {
+	for i := range len(ck) {
 		clientWg.Add(1)
 		go func(client *fdraft.Clerk, index int) {
 			defer clientWg.Done()
-			for j := 0; j < 20; j++ {
+			for j := range 20 {
 				key := fmt.Sprintf("%d_Key: %d", index, j)
 				value := fmt.Sprintf("%d_Value: %d", index, j)
 				client.Put(key, value)
@@ -198,7 +198,7 @@ func Test() {
 	// 	commitQuorum = servers[leader].Proxy.GetCommitQuorum()
 	// }
 	// servers[commitQuorum[0]].Kill()
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		key := fmt.Sprintf("Key: %d", i)
 		value := fmt.Sprintf("Value: %d", i)
 		ck[0].Put(key, value)
@@ -206,7 +206,7 @@ func Test() {
 	clientWg.Wait()
 	end := time.Now().UnixNano()
 	time.Sleep(5 * time.Second)
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		fmt.Println("\nLogs of server: ", i)
 		servers[i].Proxy.PrintRfLogs()
 	}

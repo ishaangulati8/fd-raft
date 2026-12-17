@@ -70,7 +70,7 @@ func init() {
 	log.SetFlags(log.Flags() &^ (log.Ldate | log.Ltime))
 }
 
-func Debug(serverId int, topic LogTopic, format string, a ...interface{}) {
+func Debug(serverId int, topic LogTopic, format string, a ...any) {
 	if (DebugVerbosity == 1 && topic != Info) || DebugVerbosity == 2 {
 		// if  DebugVerbosity == 1 &&
 		// 	(topic == RaftLock || topic == RaftUnlock || topic == RaftCondWait ||
@@ -89,7 +89,7 @@ func Debug(serverId int, topic LogTopic, format string, a ...interface{}) {
 	}
 }
 
-func ShardDebug(gid int, serverId int, topic LogTopic, format string, a ...interface{}) {
+func ShardDebug(gid int, serverId int, topic LogTopic, format string, a ...any) {
 	if DebugVerbosity == 3 {
 		time := time.Since(debugStart).Microseconds()
 		time /= 100

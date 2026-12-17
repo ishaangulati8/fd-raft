@@ -18,12 +18,12 @@ type Node struct {
 	Id          int    `json:"id"`
 	Address     string `json:"address"`
 	Zone        int    `json:"zone"`
-	Name        string `json:name`
-	NearByNodes []int  `json nearByNodes`
+	Name        string `json:"name"`
+	NearByNodes []int  `json:"nearByNodes"`
 }
 
 func (config Config) GetAtIndex(index int) (Node, error) {
-	if index > len(config.Nodes) {
+	if index >= len(config.Nodes) {
 
 		return Node{}, errors.New("index > len")
 	}
