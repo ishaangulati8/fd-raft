@@ -204,12 +204,12 @@ func TestKVSnapshotRoundTrip(t *testing.T) {
 	}
 }
 
-func TestKVReadSnapshotIgnoresBadData(t *testing.T) {
-	kv := &KVServer{Tbl: map[string]string{"keep": "me"}}
-	kv.readSnapshot(nil)
-	kv.readSnapshot([]byte("not gob"))
-	if kv.Tbl["keep"] != "me" {
-		t.Fatal("bad snapshot data overwrote state")
+// Carrying on with the old table would silently lose the writes in the snapshot.
+func TestKVReadSnapshotRefusesBadData(t *testing.T) {
+	good := (&KVServer{Tbl: map[string]string{"a": "1"}, ClientTbl: map[int64]applyResult{1: {OpId: 1}}}).kvServerSnapshot()
+	for name, data := range map[string][]byte{"empty": nil, "not gob": []byte("not gob"), "cut short": good[:len(good)-1]} {
+		kv := &KVServer{Tbl: map[string]string{}}
+		mustPanic(t, name, func() { kv.readSnapshot(data) })
 	}
 }
 

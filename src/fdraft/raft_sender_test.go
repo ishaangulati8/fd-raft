@@ -146,7 +146,7 @@ func newScriptedLeader(t *testing.T, p *scriptedPeer) *Raft {
 func withSnapshot(rf *Raft) {
 	rf.LastIncludedIndex, rf.LastIncludedTerm = 10, 1
 	rf.Logs = makeLogs(11, 12, 1)
-	rf.persister.SaveStateAndSnapshot(1, []byte("state"), []byte("snapshot"))
+	rf.persister.SaveWithSnapshot(rf.persistentState(), []byte("snapshot"))
 	rf.nextIndex[1], rf.matchIndex[1] = 3, 0
 }
 
@@ -652,5 +652,65 @@ func TestBatchingCommitWaitsForLeaderSave(t *testing.T) {
 	})
 	if saved := savedLastIndex(t, rf); saved < index {
 		t.Fatalf("committed index %d but the leader has saved only up to %d", index, saved)
+	}
+}
+
+// The leader sends new entries while it is still saving them, so a slow disk
+// does not delay replication; but the follower's ack alone must not commit.
+func TestLeaderSendsWhileSaving(t *testing.T) {
+	p := newScriptedPeer(t, 1)
+	rf := newScriptedLeader(t, p)
+	rf.mu.Lock()
+	rf.persist()
+	rf.nextIndex[1] = 1
+	rf.CommitQuorum = []int{1}
+	rf.mu.Unlock()
+
+	rf.persister.mu.Lock() // the leader's disk is stuck
+	stuck := true
+	defer func() {
+		if stuck {
+			rf.persister.mu.Unlock()
+		}
+	}()
+	index, _, _ := rf.Start("x")
+	waitFor(t, 2*time.Second, "follower to ack while the leader's disk is stuck", func() bool {
+		_, match := rf.peerIndexes(1)
+		return match == index
+	})
+	commit := func() int {
+		rf.mu.Lock()
+		defer rf.mu.Unlock()
+		return rf.commitIndex
+	}
+	if got := commit(); got >= index {
+		t.Fatalf("committed index %d before the leader saved it", got)
+	}
+	rf.persister.mu.Unlock()
+	stuck = false
+	waitFor(t, 2*time.Second, "commit once saved", func() bool { return commit() >= index })
+}
+
+// A save that finishes after its leader was deposed and elected again says
+// nothing about the new term: another leader may have replaced those entries.
+func TestSaveFromEarlierTermDoesNotCount(t *testing.T) {
+	rf := newScriptedLeader(t, newScriptedPeer(t, 1))
+	rf.batching = 1 // nothing is sent or saved by Start itself
+	rf.Start("x")
+
+	rf.persister.mu.Lock()
+	rf.mu.Lock()
+	rf.persistInBackground()
+	seq := rf.persister.lastQueued()
+	rf.CurrentTerm = 3 // deposed, then elected again
+	rf.mu.Unlock()
+	rf.persister.mu.Unlock()
+
+	rf.persister.Flush(seq)
+	time.Sleep(50 * time.Millisecond) // let the background save see it is done
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	if rf.durableIndex != 0 {
+		t.Fatalf("durableIndex = %d from a save in an earlier term, want 0", rf.durableIndex)
 	}
 }
