@@ -12,14 +12,16 @@ import (
 
 // newTestPersister returns a Persister whose files live in a per-test temp dir,
 // so tests never touch src/files.
-func newTestPersister(t *testing.T, id int) *Persister {
+func newTestPersister(t testing.TB, id int) *Persister {
 	t.Helper()
 	dir := t.TempDir()
-	return &Persister{
+	ps := &Persister{
 		id:           id,
 		raftFile:     filepath.Join(dir, "raft"),
 		snapshotFile: filepath.Join(dir, "snapshot"),
 	}
+	t.Cleanup(ps.Close) // before the dir is removed: leaders save in the background
+	return ps
 }
 
 // testNodes builds n nodes; each node's NearByNodes are the next two ids (mod n).

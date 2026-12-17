@@ -3,7 +3,6 @@ package fdraft
 // TODO: change the call function for request vote, append entries and install snapshot.
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"math/rand"
@@ -109,10 +108,8 @@ type Raft struct {
 	quorumChangeChan                                  chan bool // Channel to initiate commit quorum change when one of the followers hasn't responded for 20 continuos RPCs, only use non blocking send.
 	zone                                              int
 	batching                                          int
-	persistSeq                                        uint64 // numbers persisted states in the order produced; see Persister.lastSeq
-	lastEncodedState                                  []byte // encoding that persistSeq numbers; an unchanged state keeps its number
-	fallbackIndex                                     int    // leader: highest index already broadcast by fallBackToMajority this term
-	durableIndex                                      int    // leader: last log index known to be in its own stable storage; see checkCommit
+	fallbackIndex                                     int // leader: highest index already broadcast by fallBackToMajority this term
+	durableIndex                                      int // leader: last log index known to be in its own stable storage; see checkCommit
 }
 
 type Log struct {
@@ -238,94 +235,81 @@ func (rf *Raft) GetCommitQuorum() []int {
 	return commitQuorum
 }
 
-func (rf *Raft) encodedRaftState() []byte {
-	buffer := new(bytes.Buffer)
-	encoder := labgob.NewEncoder(buffer)
-	encoder.Encode(rf.VotedFor)
-	encoder.Encode(rf.CurrentTerm)
-	encoder.Encode(rf.LastIncludedIndex)
-	encoder.Encode(rf.LastIncludedTerm)
-	encoder.Encode(rf.LastKnownLeader)
-	encoder.Encode(rf.CommitQuorum)
-	encoder.Encode(rf.CommitQuorumIndex)
-	encoder.Encode(rf.CommitQuorumTerm)
-	encoder.Encode(rf.Logs)
-	return buffer.Bytes()
-}
-
-// nextPersistedState encodes the current persistent state and numbers it.
-// Call with rf.mu held. A changed state gets the next number; an unchanged one
-// keeps its number, so the Persister writes it once and later calls only wait
-// for that write instead of rewriting it (most heartbeats and rejected votes
-// change nothing). Numbering here, under rf.mu, is also what lets the
-// Persister drop a write that reaches the disk after a newer one.
-func (rf *Raft) nextPersistedState() (uint64, []byte) {
-	data := rf.encodedRaftState()
-	if rf.persistSeq == 0 || !bytes.Equal(data, rf.lastEncodedState) {
-		rf.persistSeq++
-		rf.lastEncodedState = data
+// persistentState returns the state that must survive a crash. Call with rf.mu
+// held; it shares the log with rf, so it is only valid until rf.mu is released.
+func (rf *Raft) persistentState() persistentState {
+	return persistentState{
+		Hard: hardState{
+			Term: rf.CurrentTerm, VotedFor: rf.VotedFor, LastKnownLeader: rf.LastKnownLeader,
+			CommitQuorum: rf.CommitQuorum, CommitQuorumIndex: rf.CommitQuorumIndex, CommitQuorumTerm: rf.CommitQuorumTerm,
+		},
+		LastIncludedIndex: rf.LastIncludedIndex, LastIncludedTerm: rf.LastIncludedTerm,
+		Logs: rf.Logs,
 	}
-	return rf.persistSeq, data
 }
 
 // persist writes Raft's persistent state to stable storage before returning,
 // while rf.mu is still held, so nothing can act on the new state before it is
-// written. It records how far the log is saved in durableIndex, which is what
-// lets checkCommit count the leader as a replica.
+// written. New log entries alone do not need this: see persistInBackground.
 func (rf *Raft) persist() {
-	seq, data := rf.nextPersistedState()
-	rf.persister.SaveRaftState(seq, data)
-	// A killed peer's write may have been dropped. Kill sets dead before it
-	// closes the persister, so checking after the write catches every case.
-	if !rf.killed() {
+	if rf.persister.Save(rf.persistentState()) {
 		rf.durableIndex, _ = rf.getLastLogIndexAndTerm()
 	}
 }
 
-// persistAndUnlock encodes the state under rf.mu, releases rf.mu, then writes.
+// persistAndUnlock queues the state under rf.mu, releases rf.mu, then writes.
 // RPC handlers defer it in place of rf.mu.Unlock: net/rpc sends the reply
 // only after the handler returns, and deferred calls run before that, so the
 // reply still waits for the write, but other goroutines no longer wait on
 // rf.mu while the disk does.
 func (rf *Raft) persistAndUnlock() {
-	seq, data := rf.nextPersistedState()
+	seq := rf.persister.Enqueue(rf.persistentState())
 	rf.mu.Unlock()
-	rf.persister.SaveRaftState(seq, data)
+	rf.persister.Flush(seq)
 }
 
-// restore previously persisted state.
-func (rf *Raft) readPersist(data []byte) {
-	if data == nil || len(data) < 1 { // bootstrap without any state?
+// persistInBackground saves the entries a leader has appended without making it
+// wait, so that it can send them to its followers at the same time. Call with
+// rf.mu held. Until the save is done durableIndex stays behind, so the leader's
+// own copy does not count towards committing them.
+//
+// Sending an entry first is safe. If this leader crashes before the save, it
+// comes back without the entry, but it can only append again in a later term
+// (its current one was saved before it asked for votes), so the index and term
+// never name two different entries.
+func (rf *Raft) persistInBackground() {
+	term := rf.CurrentTerm
+	index, _ := rf.getLastLogIndexAndTerm()
+	seq := rf.persister.Enqueue(rf.persistentState())
+	go func() {
+		if !rf.persister.Flush(seq) {
+			return // killed
+		}
+		rf.mu.Lock()
+		defer rf.mu.Unlock()
+		// A leader never changes its own log entries, so within this term they
+		// are still the ones that were saved.
+		if rf.role == Leader && rf.CurrentTerm == term && index > rf.durableIndex {
+			rf.durableIndex = index
+			rf.checkCommit() // the followers' replies may have come first
+		}
+	}()
+}
+
+// readPersist restores previously persisted state; nil means there is none.
+func (rf *Raft) readPersist(st *persistentState) {
+	if st == nil {
 		return
 	}
-	buffer := bytes.NewBuffer(data)
-	decoder := labgob.NewDecoder(buffer)
-	var CurrentTerm, VotedFor, LastIncludedIndex, LastIncludedTerm, LastKnownLeader int
-	var CommitQuourm []int
-	var CommitQuorumIndex, CommitQuorumTerm int
-	var Logs []Log
-	if decoder.Decode(&VotedFor) != nil ||
-		decoder.Decode(&CurrentTerm) != nil ||
-		decoder.Decode(&LastIncludedIndex) != nil ||
-		decoder.Decode(&LastIncludedTerm) != nil ||
-		decoder.Decode(&LastKnownLeader) != nil ||
-		decoder.Decode(&CommitQuourm) != nil ||
-		decoder.Decode(&CommitQuorumIndex) != nil ||
-		decoder.Decode(&CommitQuorumTerm) != nil ||
-		decoder.Decode(&Logs) != nil {
-		panic("Decode Error")
-	}
-	rf.VotedFor = VotedFor
-	rf.CurrentTerm = CurrentTerm
+	rf.VotedFor = st.Hard.VotedFor
+	rf.CurrentTerm = st.Hard.Term
 	// TODO: Add read from snapshot state here.
-	rf.LastIncludedIndex = LastIncludedIndex
-	rf.LastIncludedTerm = LastIncludedTerm
-	rf.LastKnownLeader = LastKnownLeader
-	rf.CommitQuorum = CommitQuourm
-	rf.CommitQuorumIndex, rf.CommitQuorumTerm = CommitQuorumIndex, CommitQuorumTerm
-	rf.Logs = Logs
-	// lablog.Debug(rf.me, lablog.Persist, "Read Storage VotedFor: %d, CurrentTerm: %d, Logs: %v", rf.VotedFor, rf.CurrentTerm, rf.Logs)
-
+	rf.LastIncludedIndex = st.LastIncludedIndex
+	rf.LastIncludedTerm = st.LastIncludedTerm
+	rf.LastKnownLeader = st.Hard.LastKnownLeader
+	rf.CommitQuorum = st.Hard.CommitQuorum
+	rf.CommitQuorumIndex, rf.CommitQuorumTerm = st.Hard.CommitQuorumIndex, st.Hard.CommitQuorumTerm
+	rf.Logs = st.Logs
 }
 
 // A service wants to switch to snapshot.  Only do so if Raft hasn't
@@ -373,8 +357,7 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 	rf.snapShotCache = cache
 	rf.Logs = rf.Logs[index-rf.LastIncludedIndex:]
 	rf.LastIncludedIndex, rf.LastIncludedTerm = lastIncludedIndex, lastIncludedTerm
-	seq, raftState := rf.nextPersistedState()
-	rf.persister.SaveStateAndSnapshot(seq, raftState, snapshot)
+	rf.persister.SaveWithSnapshot(rf.persistentState(), snapshot)
 	// lastLogIndex, lastLogTerm = rf.getLastLogIndexAndTerm()
 	lablog.Debug(rf.me, lablog.Snap, "Install snapshot successful for last included index %d", lastLogIndex)
 	// lablog.Debug(rf.me, lablog.Snap, "Snapshot successful for index %d, my last included index %d and  my log is %v and current lastLogIndex %d and lastLogTerm and value at index 12 %v", index, rf.LastIncludedIndex, rf.Logs, lastLogIndex, lastLogTerm)
@@ -402,7 +385,7 @@ func (rf *Raft) Start(command any) (int, int, bool) {
 		rf.newEntry = true
 		term := rf.CurrentTerm
 		if rf.batching == 0 {
-			rf.persist()
+			rf.persistInBackground()
 			rf.sendAppendEntries(term, COMMIT_QUORUM_ONLY)
 		}
 		rf.mu.Unlock()
@@ -410,6 +393,12 @@ func (rf *Raft) Start(command any) (int, int, bool) {
 	}
 	rf.mu.Unlock()
 	return index, term, isLeader
+}
+
+// start begins elections and the delivery of committed entries.
+func (rf *Raft) start() {
+	go rf.ticker()
+	go rf.committer()
 }
 
 func (rf *Raft) Kill() {
@@ -424,6 +413,8 @@ func (rf *Raft) killed() bool {
 	return z == 1
 }
 
+// Make restores a peer from its stored state. It does nothing until start is
+// called, so the caller can first check that its own state is usable too.
 func Make(peers []Node, me int,
 	persister *Persister, applyCh chan ApplyMsg, rpcServer *Server, batching int) *Raft {
 
@@ -468,11 +459,6 @@ func Make(peers []Node, me int,
 	rf.quorumChangeChan = make(chan bool) // only use non blocking send.
 	rf.zone = rf.me                       // TODO: Read from config.
 
-	// start ticker goroutine to start elections
-	go rf.ticker()
-	// go rf.heartBeatTicker()
-	go rf.committer()
-
 	//fmt.Println("Me", rf.me, " ,Commit Quourm: ", rf.CommitQuorum, " Last Leader: ", rf.LastKnownLeader)
 	return rf
 }
@@ -487,10 +473,7 @@ func (rf *Raft) batcher() {
 		if rf.newEntry && rf.role == Leader {
 			rf.newEntry = false
 			term := rf.CurrentTerm
-			rf.persist()
-			// A heartbeat or retry may have replicated these entries already;
-			// if so, this save was all their commit was waiting for.
-			rf.checkCommit()
+			rf.persistInBackground()
 			rf.sendAppendEntries(term, COMMIT_QUORUM_ONLY)
 			rf.mu.Unlock()
 		} else {
@@ -1045,9 +1028,8 @@ func (rf *Raft) findLastEntryForXTerm(term, index int) int {
 // checkCommit advances commitIndex to the last entry of this term held by the
 // whole commit quorum or by a majority. Call with rf.mu held.
 //
-// The leader counts as a holder only up to durableIndex: with batching, Start
-// leaves entries unsaved until the batcher runs, and a heartbeat or retry can
-// replicate them first. The commit quorum path always needs the leader's copy,
+// The leader counts as a holder only up to durableIndex: it sends entries while
+// it is still saving them, so followers can have them first. The commit quorum path always needs the leader's copy,
 // because the election rule accepts the last leader's vote in place of a
 // quorum member's, so the last leader must still have the entry after a crash.
 //
@@ -1458,7 +1440,11 @@ retry:
 	args.LeaderId = rf.me
 	args.LastIncludedIndex = rf.LastIncludedIndex
 	args.LastIncludedTerm = rf.LastIncludedTerm
-	args.Data = rf.persister.ReadSnapshot()
+	args.Data = rf.persister.ReadSnapshot(rf.LastIncludedIndex) // checked again: never pass on a damaged snapshot
+	if rf.killed() {
+		rf.mu.Unlock()
+		return false // Data may be nil because of it
+	}
 	args.CommitQuorum = append([]int(nil), rf.CommitQuorum...)
 	args.CommitQuorumIndex, args.CommitQuorumTerm = rf.CommitQuorumIndex, rf.CommitQuorumTerm
 	rf.mu.Unlock()
@@ -1537,7 +1523,7 @@ retry:
 func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapshotReply) {
 	rf.mu.Lock()
 	// Runs last: term, vote and leader changes are written before the reply is
-	// sent, on every path. SaveStateAndSnapshot below already wrote the full
+	// sent, on every path. SaveWithSnapshot below already wrote the full
 	// install path's state, and an unchanged state costs no second write.
 	defer rf.persistAndUnlock()
 	a, b := rf.getLastLogIndexAndTerm()
@@ -1600,8 +1586,7 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 	rf.commitIndex = max(rf.commitIndex, args.LastIncludedIndex)
 	rf.lastApplied = args.LastIncludedIndex
 	lablog.Debug(rf.me, lablog.Snap, "Install snapshot successful, LastIncludedIndex %d, LastIncludedTerm %d, CommitIndex %d, and LastAppliedIndex %d", rf.LastIncludedIndex, rf.LastIncludedTerm, rf.commitIndex, rf.lastApplied)
-	seq, encodedState := rf.nextPersistedState()
-	rf.persister.SaveStateAndSnapshot(seq, encodedState, args.Data)
+	rf.persister.SaveWithSnapshot(rf.persistentState(), args.Data)
 	rf.applyCond.Cond.Broadcast()
 	reply.Success = true
 }

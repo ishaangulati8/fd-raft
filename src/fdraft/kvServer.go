@@ -237,7 +237,10 @@ func StartKVServer(servers []Node, me int, persister *Persister, rpcServer *Serv
 	kv.ClientTbl = make(map[int64]applyResult)
 
 	// initialize from snapshot persisted before a crash
-	kv.readSnapshot(persister.ReadSnapshot())
+	if data := persister.ReadSnapshot(kv.appliedCommandIndex); data != nil {
+		kv.readSnapshot(data)
+	}
+	kv.rf.start() // only now: a node that cannot restore its state takes no part
 
 	// communication between applier and snapshoter,
 	// let applier trigger snapshoter to take a snapshot when certain amount of msgs have been applied
@@ -384,19 +387,20 @@ func (kv *KVServer) kvServerSnapshot() []byte {
 	return w.Bytes()
 }
 
-// restore previously persisted snapshot, with mutex held
+// restore previously persisted snapshot, with mutex held. Panics if it cannot
+// be decoded: the log entries it stands for are gone, so carrying on without
+// them would silently lose writes.
 func (kv *KVServer) readSnapshot(data []byte) {
-	if len(data) == 0 { // no snapshot data
-		return
-	}
 	r := bytes.NewBuffer(data)
 	d := labgob.NewDecoder(r)
 	var tbl map[string]string
 	var clientTbl map[int64]applyResult
-	if d.Decode(&tbl) != nil ||
-		d.Decode(&clientTbl) != nil {
-		lablog.Debug(kv.me, lablog.Error, "Read broken snapshot")
-		return
+	err := d.Decode(&tbl)
+	if err == nil {
+		err = d.Decode(&clientTbl)
+	}
+	if err != nil {
+		panic(fmt.Sprintf("node %d cannot decode its K/V snapshot: %v", kv.me, err))
 	}
 	kv.Tbl = tbl
 	kv.ClientTbl = clientTbl

@@ -1,7 +1,6 @@
 package fdraft
 
 import (
-	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -156,16 +155,12 @@ func TestPersistRoundTrip(t *testing.T) {
 	if !reflect.DeepEqual(restored.Logs, rf.Logs) {
 		t.Fatalf("restored logs=%v, want %v", restored.Logs, rf.Logs)
 	}
-	if !reflect.DeepEqual(rf.encodedRaftState(), rf.persister.ReadRaftState()) {
-		t.Fatal("encodedRaftState differs from what persist() wrote")
-	}
 }
 
 func TestReadPersistEmptyIsNoop(t *testing.T) {
 	rf := newTestRaft(t, 5, 0)
 	rf.CurrentTerm = 5
 	rf.readPersist(nil)
-	rf.readPersist([]byte{})
 	if rf.CurrentTerm != 5 {
 		t.Fatal("readPersist on empty data changed state")
 	}
@@ -774,7 +769,7 @@ func TestSnapshotTrimsLog(t *testing.T) {
 		rf.snapShotCache[len(rf.snapShotCache)-1].Index != 25 {
 		t.Fatalf("snapshot cache=%v, want 6..25", rf.snapShotCache)
 	}
-	if got := rf.persister.ReadSnapshot(); string(got) != string(snap) {
+	if got := rf.persister.ReadSnapshot(25); string(got) != string(snap) {
 		t.Fatalf("persisted snapshot=%.24q (%d bytes), want %q", got, len(got), snap)
 	}
 }
@@ -842,7 +837,7 @@ func TestInstallSnapshot(t *testing.T) {
 	t.Run("persists snapshot data", func(t *testing.T) {
 		rf := newTestRaft(t, 5, 0)
 		rf.InstallSnapshot(&InstallSnapshotArgs{Term: 1, LastIncludedIndex: 4, LastIncludedTerm: 1, Data: []byte("kv")}, &InstallSnapshotReply{})
-		if got := rf.persister.ReadSnapshot(); string(got) != "kv" {
+		if got := rf.persister.ReadSnapshot(4); string(got) != "kv" {
 			t.Fatalf("persisted snapshot=%.24q (%d bytes), want \"kv\"", got, len(got))
 		}
 	})
@@ -1043,9 +1038,8 @@ func TestHandlersWriteOutsideRaftLockBeforeReturning(t *testing.T) {
 				if !lockWithin(&rf.mu, time.Second) {
 					t.Fatal("rf.mu still held while the handler waits for its disk write")
 				}
-				seq := rf.persistSeq
 				rf.mu.Unlock()
-				if seq > 0 {
+				if rf.persister.lastQueued() > 0 {
 					break
 				}
 				if time.Now().After(deadline) {
@@ -1089,15 +1083,15 @@ func TestAppendEntriesStaleTermReleasesLockWithoutWriting(t *testing.T) {
 }
 
 // A changed state gets the next number; an unchanged one keeps its number.
-func TestNextPersistedStateNumbering(t *testing.T) {
+func TestEnqueueNumbering(t *testing.T) {
 	rf := newTestRaft(t, 5, 0)
-	s1, _ := rf.nextPersistedState()
-	s2, _ := rf.nextPersistedState()
+	s1 := rf.persister.Enqueue(rf.persistentState())
+	s2 := rf.persister.Enqueue(rf.persistentState())
 	if s1 == 0 || s2 != s1 {
 		t.Fatalf("unchanged state numbered %d then %d; want the same non-zero number", s1, s2)
 	}
 	rf.CurrentTerm++
-	if s3, _ := rf.nextPersistedState(); s3 != s1+1 {
+	if s3 := rf.persister.Enqueue(rf.persistentState()); s3 != s1+1 {
 		t.Fatalf("changed state numbered %d, want %d", s3, s1+1)
 	}
 }
@@ -1146,25 +1140,14 @@ func TestBecomeLeaderResetsFallbackIndex(t *testing.T) {
 	}
 }
 
-// sameFile reports whether path still names the file described by before:
-// every write renames a new file into place, so a rewrite changes it.
-func sameFile(t *testing.T, path string, before os.FileInfo) bool {
-	t.Helper()
-	after, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return os.SameFile(before, after)
-}
-
-// Heartbeats and rejected votes change nothing, so they must not rewrite (and
-// fsync) the state file.
+// Heartbeats and rejected votes change nothing, so they must not write (and
+// fsync) anything.
 func TestUnchangedStateIsNotRewritten(t *testing.T) {
 	rf := newTestRaft(t, 5, 0)
 	rf.AppendEntries(&AppendEntriesArgs{Term: 1, LeaderId: 1, Entries: makeLogs(1, 3, 1)}, &AppendEntriesReply{})
-	before, err := os.Stat(rf.persister.raftFile)
-	if err != nil {
-		t.Fatal(err)
+	before := rf.persister.RaftStateSize()
+	if before == 0 {
+		t.Fatal("new entries were not saved")
 	}
 
 	reply := &AppendEntriesReply{}
@@ -1172,17 +1155,14 @@ func TestUnchangedStateIsNotRewritten(t *testing.T) {
 	if !reply.Success {
 		t.Fatalf("heartbeat rejected: %+v", reply)
 	}
-	if !sameFile(t, rf.persister.raftFile, before) {
-		t.Fatal("heartbeat rewrote the state file")
-	}
 	rf.RequestVote(&RequestVoteArgs{Term: 0, CandidateId: 2}, &RequestVoteReply{})
-	if !sameFile(t, rf.persister.raftFile, before) {
-		t.Fatal("stale vote request rewrote the state file")
+	if got := rf.persister.RaftStateSize(); got != before {
+		t.Fatalf("a heartbeat and a stale vote request wrote %d bytes", got-before)
 	}
 
 	rf.AppendEntries(&AppendEntriesArgs{Term: 1, LeaderId: 1, PrevLogIndex: 3, PrevLogTerm: 1, Entries: makeLogs(4, 4, 1)}, &AppendEntriesReply{})
-	if sameFile(t, rf.persister.raftFile, before) {
-		t.Fatal("a new entry did not rewrite the state file")
+	if rf.persister.RaftStateSize() == before {
+		t.Fatal("a new entry was not written")
 	}
 }
 
@@ -1219,10 +1199,7 @@ func TestUnchangedStateWaitsForInFlightWrite(t *testing.T) {
 	// wait until the change has been numbered (and rf.mu released)
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		rf.mu.Lock()
-		seq := rf.persistSeq
-		rf.mu.Unlock()
-		if seq > 0 {
+		if rf.persister.lastQueued() > 0 {
 			break
 		}
 		if time.Now().After(deadline) {

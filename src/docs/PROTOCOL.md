@@ -69,7 +69,7 @@ The protocol has two phases:
 | `LastIncludedTerm` / `LastIncludedIndex` | Snapshot boundary (or `null`). |
 | `CommitQuorumIndex` / `CommitQuorumTerm` | Log index/term of the committed (or announced) commit-quorum change entry (thesis typo: “CommitQuourm…”). |
 
-> **Implementation note (fd-raft):** all of the above are gob-encoded into one state file per node (`persister.go`). `CommitQuorumIndex`/`CommitQuorumTerm` are `0,0` when no quorum has been announced; `VotedFor`, `LastKnownLeader` use `-1` for `null`. The vote is cleared only when the term increases (`becomeFollower`), never on a same-term step-down.
+> **Implementation note (fd-raft):** all of the above are stored in one checksummed write-ahead log per node (`wal.go`, `persister.go`); see §15.1. Every change is durable before the node acts on it: before a vote or an `AppendEntries`/`InstallSnapshot` reply is sent, and before a candidate asks for votes. The one exception is the leader's own new entries, covered in the Rule R6 note. `CommitQuorumIndex`/`CommitQuorumTerm` are `0,0` when no quorum has been announced; `VotedFor`, `LastKnownLeader` use `-1` for `null`. The vote is cleared only when the term increases (`becomeFollower`), never on a same-term step-down.
 
 ### 4.2 Volatile state (all nodes)
 
@@ -311,6 +311,13 @@ Advance `CommitIndex` to the highest index \(i\) such that the entry at \(i\) is
 
 (used always during CQ change; also as fallback when CQ cannot agree—see limitations).
 
+> **Implementation note (fd-raft):** the leader sends new entries to followers while it is still writing them to its own disk. It tracks the highest index it has saved in this term (`durableIndex`, reset to 0 on election) and counts itself only for entries up to that index:
+>
+> - **CQ commit** needs every CQ member **and** the leader's own saved copy. With \(k = 1\), a committed entry is therefore on at least two disks.
+> - **Majority commit** counts the leader only once its copy is saved. A majority of followers alone is enough.
+>
+> Only entries from the current term are committed this way (`checkCommit` in `raft.go`); earlier ones are committed along with them.
+
 ### Rule R7 — Thrifty send path
 
 For committing client entries under a healthy CQ, the leader may **only wait on CQ** for the commit decision, while still heartbeating everyone. Non-CQ followers catch up asynchronously.
@@ -380,11 +387,13 @@ Take a snapshot when
 |\mathrm{log}| \ge |\mathrm{previous\ snapshot}| \times \textit{expansionFactor}.
 \]
 
-> **Implementation note (fd-raft):** the KV server (`kvServer.go`) snapshots when the persisted Raft state exceeds 90% of `maxraftstate` (1 MB), or after 500 applied commands, whichever comes first. The leader keeps the last 20 compacted entries in memory so followers just behind the snapshot boundary can still be served by `AppendEntries`.
+> **Implementation note (fd-raft):** the KV server (`kvServer.go`) takes a snapshot when the write-ahead log file is larger than 90% of `maxraftstate` (1 MB). It checks the size on a timer (at most 100 s, sooner as the log fills up) and whenever more than 500 entries have been applied since the last such check was triggered; reaching 500 entries does not cause a snapshot by itself. The leader keeps the last 20 compacted entries in memory so followers just behind the snapshot boundary can still be served by `AppendEntries`.
 
 ### Rule S3 — `InstallSnapshot`
 
 If a follower is so far behind that needed entries were truncated, the leader sends `InstallSnapshot` including CQ metadata.
+
+> **Implementation note (fd-raft):** the leader reads the snapshot from disk for each attempt and verifies its checksum and log position first. If the check fails, the leader stops instead of passing on a damaged snapshot.
 
 ### Rule C8 / S4 — CQ update via snapshot
 
@@ -495,6 +504,44 @@ If CQ misses latency targets, pick \(k\) fastest followers, append CQ no-op, rep
 
 Reference implementation (Go): election timeout thread, heartbeat ticker, per-peer RPC threads, state-machine applier, TCP `net/rpc` + `gob`. Open-sourced by the author as `fd-raft`.
 
+### 15.1 Stable storage (fd-raft)
+
+This section describes the current code, not the thesis. Each node has two files in `files/`:
+
+| File | Contents |
+|---|---|
+| `raft_<id>.wal` | Persistent state of §4.1: term, vote, CQ metadata, snapshot boundary, and the log after it |
+| `snapshot_<id>` | State machine (key-value table and per-client duplicate table) up to the snapshot boundary |
+
+**Write-ahead log.** The file is only appended to. Its first frame holds the complete state; each later frame holds only what changed. Every frame has a sequence number and checksums (CRC32C), and is one write followed by one `fsync`. Changes that queue up while the disk is busy are written together as one frame. A snapshot, or the first write after a restart, starts a new file, which is written separately and renamed into place.
+
+**Snapshot file.** A header holds the last log index covered, the data length, and checksums of the data and of the header. The snapshot is written **before** the new log file. A crash between the two leaves a snapshot that is newer than the log; this is safe, because replayed commands are recognised as duplicates. The opposite order could lose entries.
+
+**Recovery.** A node checks both files before it takes part in elections or serves requests:
+
+| Found on restart | Result |
+|---|---|
+| Last log frame incomplete or damaged (and not the only one) | Treated as a write the crash interrupted, and dropped |
+| Damage earlier in the log, or in its first frame | Node refuses to start |
+| Snapshot damaged, or ending before the log starts | Node refuses to start |
+| Snapshot missing although the log was compacted | Node refuses to start |
+| Snapshot newer than the log start | Accepted |
+
+Refusing is necessary for safety: a node that has forgotten a vote or an acknowledged entry breaks the quorum intersection in Rule Q3, and one with an incomplete state machine would return wrong results.
+
+**Failed writes.** If a write or `fsync` fails, for example because the disk is full, the node stops and does not retry.
+
+**Repair.**
+
+- *Damaged or missing snapshot:* replace only `snapshot_<id>` with the snapshot of a healthy node, and keep the node's own `.wal`. A copy that is too old is refused.
+- *Damaged log:* there is no safe local repair. Do **not** delete the files and restart the node under the same id: it could help elect a leader that lacks committed entries. Replacing it safely needs membership changes, which are not implemented.
+
+**Limits.**
+
+- Damage to the last log frame *after* it became durable looks the same as an interrupted write, so it is dropped too.
+- Files from earlier versions are still read. An old state file is converted on the first write and kept as `raft_<id>.old`. Old snapshot files have no checksum, so damage is noticed only if the data no longer decodes. Earlier versions cannot read the new files.
+- `FDRAFT_SYNC_WRITES=0` turns `fsync` off. State then survives a process crash, but not necessarily a power loss. Use the same setting for every system in a comparison.
+
 ---
 
 ## 16. Normative rule checklist
@@ -502,13 +549,13 @@ Reference implementation (Go): election timeout thread, heartbeat ticker, per-pe
 Use this as a concise “rules of the protocol” list:
 
 1. **Roles:** follower / candidate / leader; terms increase monotonically.
-2. **Persistence:** term, vote, log, CQ metadata survive crashes.
+2. **Persistence:** term, vote, log, CQ metadata survive crashes. *(fd-raft: a node that cannot recover them, or its snapshot, refuses to start; see §15.1.)*
 3. **Timeouts:** randomized election timeouts; heartbeats reset them.
 4. **Vote grant:** ≤1 vote/term; Raft log up-to-date test.
 5. **Election win:** majority **∧** (no prior leader ∨ last-leader vote ∨ CQ vote). *(fd-raft: `> majority` for the last-leader/CQ branches, plus the `> N − k` pessimistic branch; see Rule Q2 note.)*
 6. **Leader start:** announce CQ via no-op; init next/match indexes; heartbeat all.
 7. **Append path:** leader appends; consistency-checked replication; conflict backtracking.
-8. **Commit:** full CQ agreement **or** cluster majority; thrifty send to CQ when healthy.
+8. **Commit:** full CQ agreement **or** cluster majority; thrifty send to CQ when healthy. *(fd-raft: the leader's own copy counts only once saved, and CQ commit requires it; see Rule R6 note.)*
 9. **During CQ change:** majority commit only; activate new CQ only after CQ no-op commits.
 10. **CQ selection:** size \(k\) fixed; pick lowest EWMA / fewest unanswered RPCs.
 11. **Authority:** heartbeats to **all** nodes even when committing via CQ.
@@ -518,4 +565,4 @@ Use this as a concise “rules of the protocol” list:
 
 ---
 
-*This specification is a faithful restatement of Gulati (2023), Chapter 3, for study and implementation. Where the thesis figure text and prose diverge slightly (e.g. field naming `PrevIndex` vs `PrevLogIndex`), Raft-standard names from Figure 3.3 are preferred.*
+*Apart from the notes marked “fd-raft” and §15.1, this specification is a faithful restatement of Gulati (2023), Chapter 3, for study and implementation. Where the thesis figure text and prose diverge slightly (e.g. field naming `PrevIndex` vs `PrevLogIndex`), Raft-standard names from Figure 3.3 are preferred.*

@@ -5,171 +5,201 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
-	"path/filepath"
+	"reflect"
+	"slices"
 	"testing"
 )
 
-// persisterHarness drives a real Persister and a model of what its files must
-// hold side by side, and checks them against each other after every step.
+// persisterHarness drives a real Persister and a model of what it must recover
+// side by side. The steps are the changes Raft makes to its state (new terms,
+// appends, conflicts, snapshots), each queued and later flushed, and crashes:
+//   - crash loses whatever was queued but not flushed;
+//   - a torn crash also leaves part of one more write at the end of the file.
 //
-// Besides the API calls it simulates two kinds of crash:
-//   - tornWrite: a write died before its rename, leaving a partial temp file
-//     next to the real one. The real file must be unaffected, and the next
-//     write must replace the leftover.
-//   - reopen: the process restarts. A fresh Persister opens the same files;
-//     its in-memory sequence number starts again from zero.
+// After every crash a fresh Persister opens the same files and must recover
+// exactly the last flushed state and snapshot.
 type persisterHarness struct {
 	t   testing.TB
-	dir string
 	ps  *Persister
 	log []string // steps so far, printed on failure
 
-	// model
-	raft, snap []byte // nil = file absent
-	lastSeq    uint64
-	closed     bool
+	cur           persistentState // Raft's state in memory
+	disk          *persistentState
+	snap          []byte
+	lastQueued    uint64
+	nextCommand   int
+	sawTornWrites int
 }
 
 func newPersisterHarness(t testing.TB) *persisterHarness {
-	h := &persisterHarness{t: t, dir: t.TempDir()}
-	h.ps = h.open()
+	h := &persisterHarness{t: t, ps: newTestPersister(t, 0)}
+	h.cur.Hard.VotedFor = NULL_VALUE
 	return h
-}
-
-func (h *persisterHarness) open() *Persister {
-	return &Persister{raftFile: filepath.Join(h.dir, "raft"), snapshotFile: filepath.Join(h.dir, "snapshot")}
 }
 
 func (h *persisterHarness) step(format string, args ...any) {
 	h.log = append(h.log, fmt.Sprintf(format, args...))
 }
 
-func (h *persisterHarness) saveRaftState(seq uint64, state []byte) {
-	h.step("SaveRaftState(%d, %q)", seq, state)
-	h.ps.SaveRaftState(seq, state)
-	if !h.closed && seq > h.lastSeq {
-		h.raft, h.lastSeq = state, seq
+func (h *persisterHarness) last() int { return h.cur.LastIncludedIndex + len(h.cur.Logs) }
+
+func (h *persisterHarness) append(n int) {
+	h.step("append %d", n)
+	for range n {
+		h.nextCommand++
+		h.cur.Logs = append(h.cur.Logs, Log{Term: h.cur.Hard.Term, Index: h.last() + 1, Command: h.nextCommand, Type: CLIENT_OPERATION})
 	}
-	h.check()
 }
 
-func (h *persisterHarness) saveStateAndSnapshot(seq uint64, state, snap []byte) {
-	h.step("SaveStateAndSnapshot(%d, %q, %q)", seq, state, snap)
-	h.ps.SaveStateAndSnapshot(seq, state, snap)
-	if !h.closed && seq >= h.lastSeq {
-		if seq > h.lastSeq {
-			h.raft, h.lastSeq = state, seq
-		}
-		h.snap = snap
-	}
-	h.check()
+// conflict replaces the log from a point on, as a new leader's entries do. It
+// writes into the same array, like AppendEntries.
+func (h *persisterHarness) conflict(drop, n int) {
+	drop = min(drop, len(h.cur.Logs))
+	h.step("new term, replace last %d", drop)
+	h.cur.Hard.Term++
+	h.cur.Hard.VotedFor = NULL_VALUE
+	h.cur.Logs = h.cur.Logs[:len(h.cur.Logs)-drop]
+	h.append(n)
 }
 
-func (h *persisterHarness) close() {
-	h.step("Close()")
+func (h *persisterHarness) enqueue() {
+	h.step("enqueue")
+	h.lastQueued = h.ps.Enqueue(h.cur)
+}
+
+func (h *persisterHarness) saved() {
+	c := h.cur
+	c.Logs = slices.Clone(c.Logs)
+	c.Hard.CommitQuorum = slices.Clone(c.Hard.CommitQuorum)
+	h.disk = &c
+}
+
+func (h *persisterHarness) save() {
+	h.enqueue()
+	h.step("flush")
+	if !h.ps.Flush(h.lastQueued) {
+		h.fail("Flush(%d) reported a dropped write", h.lastQueued)
+	}
+	h.saved()
+}
+
+func (h *persisterHarness) snapshot(through int) {
+	if len(h.cur.Logs) == 0 {
+		return
+	}
+	n := 1 + through%len(h.cur.Logs)
+	h.step("snapshot of %d entries", n)
+	e := h.cur.Logs[n-1]
+	h.cur.LastIncludedIndex, h.cur.LastIncludedTerm = e.Index, e.Term
+	h.cur.Logs = h.cur.Logs[n:]
+	h.snap = fmt.Appendf(nil, "snapshot through %d", e.Index)
+	if !h.ps.SaveWithSnapshot(h.cur, h.snap) {
+		h.fail("snapshot dropped")
+	}
+	h.saved()
+}
+
+func (h *persisterHarness) crash(torn int) {
+	h.step("crash, torn=%d", torn)
+	appending := h.ps.log != nil // else this process would start a new file
 	h.ps.Close()
-	h.closed = true
+	if torn > 0 && appending {
+		// Cut a real frame short: what a write that was under way leaves.
+		data, err := os.ReadFile(h.ps.walFile())
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		w := &wal{seq: lastFrameSeq(h.t, data)}
+		frame := encodeFrame(h.t, w, &walRecord{Hard: hardState{Term: 999}, Keep: 0})
+		os.WriteFile(h.ps.walFile(), append(data, frame[:torn%len(frame)]...), 0666)
+		h.sawTornWrites++
+	}
+	h.ps = h.ps.Copy()
 	h.check()
+	if h.disk != nil {
+		h.cur = *h.ps.ReadRaftState()
+	} else {
+		h.cur = persistentState{Hard: hardState{VotedFor: NULL_VALUE}}
+	}
 }
 
-func (h *persisterHarness) tornWrite(snapshotFile bool, junk []byte) {
-	path := h.ps.raftFile
-	if snapshotFile {
-		path = h.ps.snapshotFile
-	}
-	h.step("torn write of %s: %q", filepath.Base(path), junk)
-	if err := os.WriteFile(path+"-temp", junk, 0666); err != nil {
-		h.t.Fatal(err)
-	}
-	h.check()
-}
-
-func (h *persisterHarness) reopen() {
-	h.step("crash and reopen")
-	h.ps = h.open()
-	h.lastSeq, h.closed = 0, false
-	h.check()
+func (h *persisterHarness) fail(format string, args ...any) {
+	h.t.Helper()
+	h.t.Fatalf("%s\nsteps:\n%s", fmt.Sprintf(format, args...), joinLines(h.log))
 }
 
 func (h *persisterHarness) check() {
 	h.t.Helper()
-	fail := func(format string, args ...any) {
-		h.t.Helper()
-		h.t.Fatalf("%s\nsteps:\n  %s", fmt.Sprintf(format, args...), joinLines(h.log))
+	got := h.ps.ReadRaftState()
+	if (got == nil) != (h.disk == nil) || got != nil && !sameState(got, h.disk) {
+		h.fail("recovered %+v, want %+v", got, h.disk)
 	}
-	if got := h.ps.ReadRaftState(); !bytes.Equal(got, h.raft) {
-		fail("ReadRaftState = %q, want %q", got, h.raft)
+	lastIncluded := 0
+	if h.disk != nil {
+		lastIncluded = h.disk.LastIncludedIndex
 	}
-	if got := h.ps.ReadSnapshot(); !bytes.Equal(got, h.snap) {
-		fail("ReadSnapshot = %q, want %q", got, h.snap)
+	if got := h.ps.ReadSnapshot(lastIncluded); !bytes.Equal(got, h.snap) {
+		h.fail("snapshot %q, want %q", got, h.snap)
 	}
-	if got := h.ps.RaftStateSize(); got != int64(len(h.raft)) {
-		fail("RaftStateSize = %d, want %d", got, len(h.raft))
-	}
-	if got := h.ps.SnapshotSize(); got != int64(len(h.snap)) {
-		fail("SnapshotSize = %d, want %d", got, len(h.snap))
-	}
+}
+
+func sameState(a, b *persistentState) bool {
+	return a.Hard.equal(b.Hard) && a.LastIncludedIndex == b.LastIncludedIndex && a.LastIncludedTerm == b.LastIncludedTerm &&
+		len(a.Logs) == len(b.Logs) && (len(a.Logs) == 0 || reflect.DeepEqual(a.Logs, b.Logs))
 }
 
 func joinLines(lines []string) string {
 	var b bytes.Buffer
-	for i, l := range lines {
-		if i > 0 {
-			b.WriteString("\n  ")
-		}
-		b.WriteString(l)
+	for _, l := range lines {
+		fmt.Fprintf(&b, "  %s\n", l)
 	}
 	return b.String()
 }
 
 // run interprets ops as a step program, so random tests and the fuzzer share
-// one decoder. Sequence numbers are drawn near lastSeq, so stale, repeated and
-// newer writes all occur often.
+// one decoder.
 func (h *persisterHarness) run(ops []byte) {
-	next := func() byte {
+	next := func() int {
 		if len(ops) == 0 {
 			return 0
 		}
 		b := ops[0]
 		ops = ops[1:]
-		return b
+		return int(b)
 	}
-	seq := func() uint64 {
-		d := int64(next()%6) - 2 // -2 .. +3
-		if s := int64(h.lastSeq) + d; s > 0 {
-			return uint64(s)
-		}
-		return 0
-	}
-	payload := func(tag string) []byte {
-		return []byte(fmt.Sprintf("%s-%d-%s", tag, next(), bytes.Repeat([]byte{'x'}, int(next()%32))))
-	}
-	for i := 0; len(ops) > 0; i++ {
-		switch next() % 10 {
-		case 0, 1, 2, 3:
-			h.saveRaftState(seq(), payload("state"))
-		case 4, 5:
-			h.saveStateAndSnapshot(seq(), payload("state"), payload("snap"))
+	for len(ops) > 0 {
+		switch next() % 12 {
+		case 0, 1, 2:
+			h.append(1 + next()%4)
+		case 3:
+			h.conflict(next()%5, next()%4)
+		case 4:
+			h.cur.Hard.VotedFor = next() % 5
+		case 5:
+			h.cur.Hard.CommitQuorum = []int{next() % 5}
+			h.cur.Hard.CommitQuorumIndex, h.cur.Hard.CommitQuorumTerm = h.last(), h.cur.Hard.Term
 		case 6:
-			h.tornWrite(next()%2 == 1, payload("junk")[:int(next())%8])
-		case 7:
-			h.reopen()
-		case 8:
-			if next()%4 == 0 { // rarer: everything after it is a no-op until reopen
-				h.close()
-			}
-		case 9:
-			h.check()
+			h.enqueue()
+		case 7, 8, 9:
+			h.save()
+		case 10:
+			h.snapshot(next())
+		case 11:
+			h.crash(next())
 		}
 	}
+	h.save()
+	h.crash(0)
 }
 
 // TestPersisterModel runs many random step programs against the model.
 func TestPersisterModel(t *testing.T) {
+	noFsync(t)
 	seed := rand.Int63()
 	r := rand.New(rand.NewSource(seed))
-	for i := range 200 {
-		ops := make([]byte, 30+r.Intn(60))
+	torn := 0
+	for i := range 300 {
+		ops := make([]byte, 30+r.Intn(150))
 		r.Read(ops)
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			defer func() {
@@ -177,8 +207,13 @@ func TestPersisterModel(t *testing.T) {
 					t.Logf("seed %d, program %d: %v", seed, i, ops)
 				}
 			}()
-			newPersisterHarness(t).run(ops)
+			h := newPersisterHarness(t)
+			h.run(ops)
+			torn += h.sawTornWrites
 		})
+	}
+	if torn == 0 {
+		t.Error("no program tore a write")
 	}
 }
 
@@ -186,41 +221,17 @@ func TestPersisterModel(t *testing.T) {
 //
 //	go test -run '^$' -fuzz FuzzPersister -fuzztime 60s ./fdraft/
 func FuzzPersister(f *testing.F) {
-	f.Add([]byte{0, 3, 1, 1, 0, 3, 2, 2})          // newer, then older SaveRaftState
-	f.Add([]byte{4, 3, 1, 1, 2, 3, 0, 2, 1, 1})    // snapshot, then stale state write
-	f.Add([]byte{0, 3, 1, 1, 6, 0, 1, 1, 7, 7, 9}) // torn raft write, crash, reopen
-	f.Add([]byte{0, 3, 1, 1, 8, 0, 0, 3, 2, 2, 7}) // close drops writes, reopen allows them
+	prev := syncWrites
+	syncWrites = false // many more programs per second; crashes here keep the page cache
+	f.Cleanup(func() { syncWrites = prev })
+	f.Add([]byte{0, 3, 7, 3, 2, 2, 7, 11, 0})     // append, save, conflict, save, crash
+	f.Add([]byte{0, 3, 7, 10, 1, 0, 2, 6, 11, 9}) // snapshot, then a torn crash with a change queued
+	f.Add([]byte{0, 3, 6, 3, 2, 2, 6, 10, 0, 11}) // snapshot with older changes still queued
+	f.Add([]byte{0, 3, 7, 11, 0, 11, 5, 0, 1, 7}) // two crashes without a write between
 	f.Fuzz(func(t *testing.T, ops []byte) {
 		if len(ops) > 512 {
 			return
 		}
 		newPersisterHarness(t).run(ops)
 	})
-}
-
-// A crash during a write leaves only the temp file behind: the last complete
-// state is what a restarted peer reads, and the next write cleans up.
-func TestPersisterTornWriteAndRestart(t *testing.T) {
-	h := newPersisterHarness(t)
-	h.saveStateAndSnapshot(1, []byte("state-1"), []byte("snap-1"))
-	h.tornWrite(false, []byte("sta"))
-	h.tornWrite(true, []byte("sn"))
-	h.reopen()
-	h.saveRaftState(1, []byte("state-1-again")) // seq restarts from zero after a restart
-	h.saveStateAndSnapshot(2, []byte("state-2"), []byte("snap-2"))
-	for _, p := range []string{h.ps.raftFile, h.ps.snapshotFile} {
-		if _, err := os.Stat(p + "-temp"); !os.IsNotExist(err) {
-			t.Fatalf("%s-temp left behind after a successful write", filepath.Base(p))
-		}
-	}
-}
-
-// A closed persister still serves reads: Kill closes it while the peer may
-// still be reading its state.
-func TestPersisterReadsAfterClose(t *testing.T) {
-	h := newPersisterHarness(t)
-	h.saveStateAndSnapshot(1, []byte("state"), []byte("snap"))
-	h.close()
-	h.saveRaftState(2, []byte("dropped"))
-	h.check()
 }

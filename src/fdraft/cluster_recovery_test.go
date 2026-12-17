@@ -3,6 +3,8 @@ package fdraft
 import (
 	"fmt"
 	"maps"
+	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -175,4 +177,68 @@ func TestClusterCrashRestart(t *testing.T) {
 	})
 	write("writes after full restart", "k8", "k9")
 	c.waitReplicated(20*time.Second, want)
+}
+
+// Every node crashes at once while clients are writing, each leaving part of an
+// interrupted write at the end of its WAL. After the restart, every write that
+// was acknowledged is still there.
+func TestClusterCrashDuringWrites(t *testing.T) {
+	skipShort(t)
+	for _, batching := range []int{0, 1} {
+		t.Run(fmt.Sprintf("batching=%d", batching), func(t *testing.T) {
+			c := newTestClusterOpts(t, 5, clusterOpts{batching: batching, maxraftstate: -1})
+			leader := c.waitLeader(30 * time.Second)
+			const clients = 8
+			var acked [clients]atomic.Int64
+			var stop atomic.Bool
+			for i := range clients {
+				go func() {
+					ck := c.clerk()
+					ck.leader = leader
+					for n := 1; !stop.Load(); n++ {
+						ck.Put(fmt.Sprintf("c%d-%d", i, n), fmt.Sprint(n))
+						// A write acknowledged after the crash began may have
+						// gone through once the nodes were back: not counted.
+						if !stop.Load() {
+							acked[i].Store(int64(n))
+						}
+					}
+				}()
+			}
+			time.Sleep(2 * time.Second)
+			stop.Store(true)
+			for i := range c.servers {
+				c.kill(i)
+			}
+			total := int64(0)
+			for i := range c.servers {
+				path := c.persister(i).walFile()
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				frame := encodeFrame(t, &wal{seq: lastFrameSeq(t, data)}, &walRecord{Entries: makeLogs(1, 5, 1)})
+				os.WriteFile(path, append(data, frame[:len(frame)-1-i]...), 0666)
+			}
+			for i := range c.servers {
+				c.restart(i)
+			}
+			c.waitLeader(40 * time.Second)
+			ck := c.clerk()
+			within(t, 60*time.Second, "reads after restart", func() {
+				for i := range clients {
+					for n := int64(1); n <= acked[i].Load(); n++ {
+						total++
+						if got := ck.Get(fmt.Sprintf("c%d-%d", i, n)); got != fmt.Sprint(n) {
+							t.Errorf("acknowledged write c%d-%d reads %q after the crash", i, n, got)
+						}
+					}
+				}
+			})
+			if total == 0 {
+				t.Fatal("no write was acknowledged before the crash")
+			}
+			t.Logf("%d acknowledged writes survived", total)
+		})
+	}
 }
